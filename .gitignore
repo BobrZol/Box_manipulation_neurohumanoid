@@ -1,0 +1,6 @@
+/artifacts/
+.ipynb_checkpoints/
+.env
+kaggle.json
+/recordings/
+__pycache__/

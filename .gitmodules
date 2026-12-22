@@ -1,0 +1,6 @@
+[submodule "external/neurohumanoid_ROS"]
+	path = external/neurohumanoid_ROS
+	url = https://github.com/AlexArutiunian/neurohumanoid_ROS.git
+[submodule "external/unitreeG1_action_API"]
+	path = external/unitreeG1_action_API
+	url = https://github.com/RomanSentsov/unitreeG1_action_API.git
