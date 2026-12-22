@@ -10,6 +10,7 @@ find_package(ament_index_cpp REQUIRED)
 find_package(urdf REQUIRED)
 find_package(service_interfaces REQUIRED)
 find_library(MODBUS modbus REQUIRED)
+find_path(MODBUS_INCLUDE_DIR modbus/modbus.h REQUIRED)
 
 set(api "${CMAKE_CURRENT_SOURCE_DIR}/../../external/unitreeG1_action_API/src")
 set(arm "${api}/g1_manip_server_test1")
@@ -30,7 +31,7 @@ string(REPLACE "Setpos_Server = this->create_service"
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/hands.cpp"
   "#include <sensor_msgs/msg/image.hpp>\n#include <array>\n#include <cstring>\n${code}")
 add_executable(box_hands "${CMAKE_CURRENT_BINARY_DIR}/hands.cpp")
-target_include_directories(box_hands PRIVATE src)
+target_include_directories(box_hands PRIVATE src "${MODBUS_INCLUDE_DIR}")
 target_link_libraries(box_hands ${MODBUS})
 ament_target_dependencies(box_hands rclcpp sensor_msgs service_interfaces)
 install(TARGETS box_arms box_hands DESTINATION lib/${PROJECT_NAME})
