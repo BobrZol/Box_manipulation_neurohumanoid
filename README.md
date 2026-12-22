@@ -1,4 +1,15 @@
-# YOLOE-26s · длинный прогон на двух T4
+# Захват коробки двумя руками Unitree G1
+
+[Адаптивный захват и ROS 2](GRASP.md) · [Измерения по RGB-D](SUPPORTFRAME.md)
+
+Локальная демонстрация регулятора без подключения к роботу
+
+```bash
+source /home/sasha/Documents/venv/bin/activate
+python -m grasp
+```
+
+## YOLOE-26s · длинный прогон на двух T4
 
 Для измерения коробок по записям RGB-D см. [SupportFrame](SUPPORTFRAME.md). В модуле есть демонстрация открытой и закрытой коробки без камеры.
 

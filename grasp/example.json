@@ -1,0 +1,32 @@
+{
+  "commissioned": false,
+  "camera_rotation": null,
+  "camera_xyz_mm": null,
+  "contact_R_ee": [null, null],
+  "contact_from_ee_mm": null,
+  "table_center_mm": null,
+  "table_size_mm": null,
+  "flap_keepout_mm": null,
+  "min_face_mm": null,
+  "contact_allowance_mm": null,
+  "open_positions": null,
+  "position_tolerance": null,
+  "tau_bias_nm": null,
+  "min_singular_m": null,
+  "max_residual_nm": null,
+  "max_disagreement_n": null,
+  "max_speed_rad_s": null,
+  "max_mismatch_mm": null,
+  "palm": {
+    "threshold": null,
+    "peak": null,
+    "gains": null,
+    "min_cells": null
+  },
+  "limits": {
+    "preload_n": null,
+    "max_normal_n": null,
+    "max_load_n": null,
+    "max_compression_mm": null
+  }
+}

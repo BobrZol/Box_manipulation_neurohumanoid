@@ -4,3 +4,8 @@
 kaggle.json
 /recordings/
 __pycache__/
+/build/
+/install/
+/log/
+/grasp.local.json
+/limits.local.yaml

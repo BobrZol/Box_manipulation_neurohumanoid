@@ -1,0 +1,10 @@
+# Нулевые пределы блокируют запуск до калибровки. Порядок указан в GRASP.md.
+box_arms:
+  ros__parameters:
+    enable_hardware: false
+    speed_rad_s: 0.0
+    tracking_rad: 0.0
+    raw_cell_limit: 0
+    kp: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    kd: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    torque_limit_nm: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
