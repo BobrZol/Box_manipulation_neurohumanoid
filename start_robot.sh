@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# По умолчанию запускаются только камера и кисти. Для моста нужен отдельный допуск.
+set -eo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+if [[ -z ${ROS_DISTRO:-} ]]; then
+    for distro in humble jazzy; do
+        if [[ -f /opt/ros/$distro/setup.bash ]]; then
+            source "/opt/ros/$distro/setup.bash"
+            break
+        fi
+    done
+fi
+source install/setup.bash
+: "${DOWN_SERIAL:?Укажите DOWN_SERIAL нижней RealSense}"
+: "${LEFT_IP:?Укажите LEFT_IP левой кисти}"
+: "${RIGHT_IP:?Укажите RIGHT_IP правой кисти}"
+[[ $# == 0 || ( $# == 1 && $1 == --arms && -s limits.local.yaml ) ]] || {
+    echo 'Для --arms требуется limits.local.yaml' >&2
+    exit 2
+}
+dir="$PWD/logs/robot-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+mkdir -p "$dir"
+export ROS_LOG_DIR="$dir/ros"
+echo "Логи робота $dir"
+git rev-parse HEAD > "$dir/revision"
+pids=()
+# Вход: нет. Выход: код завершения. Останавливает запущенные дочерние процессы.
+cleanup_nodes() {
+    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+    wait || true
+}
+trap cleanup_nodes EXIT
+trap 'exit 130' INT TERM
+camera="$(ros2 pkg prefix g1_control)/lib/g1_control/camera_node"
+bridge="$(ros2 pkg prefix box_bridge)/lib/box_bridge"
+"$camera" --ros-args -p front_enabled:=false -p "down_serial:='$DOWN_SERIAL'" \
+    >"$dir/camera.log" 2>&1 &
+pids+=("$!")
+"$bridge/box_hands" --ros-args -p "left_ip:=$LEFT_IP" -p "right_ip:=$RIGHT_IP" \
+    >"$dir/hands.log" 2>&1 &
+pids+=("$!")
+if [[ ${1:-} == --arms ]]; then
+    "$bridge/box_arms" --ros-args --params-file "$PWD/limits.local.yaml" \
+        >"$dir/arms.log" 2>&1 &
+    pids+=("$!")
+fi
+wait -n
+echo "Узел завершился. Проверьте $dir" >&2
+exit 1
