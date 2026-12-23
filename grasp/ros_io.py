@@ -92,19 +92,29 @@ class CameraAPI:
             raise Stop("camera_timeout")
         color, depth, info = pair
         self.previous = stamp(color)
-        if (any(m.header.frame_id != "camera_down_optical_frame" for m in pair)
-                or any((m.height, m.width) != (info.height, info.width) for m in pair)):
-            raise Stop("camera_alignment")
-        k = np.array(info.k).reshape(3, 3)
-        bgr, z = pixels(color, "bgr8"), pixels(depth, "16UC1")
-        if np.any(info.d):
-            if info.distortion_model not in ("plumb_bob", "brown_conrady"):
-                raise Stop("unsupported_distortion")
-            maps = cv2.initUndistortRectifyMap(k, np.array(info.d), None, k,
-                                              (info.width, info.height), cv2.CV_32FC1)
-            bgr = cv2.remap(bgr, *maps, cv2.INTER_LINEAR)
-            z = cv2.remap(z, *maps, cv2.INTER_NEAREST)
-        return Frame(bgr, z, k, self.previous)
+        return aligned_frame(color, depth, info)
+
+
+def aligned_frame(color: Image, depth: Image, info: CameraInfo) -> Frame:
+    """
+    Вход: color и depth (Image) — RGB-D, info (CameraInfo) — параметры камеры.
+    Выход: Frame — совмещённый кадр без дисторсии.
+    Описание функции: одинаково обрабатывает данные ROS и запись.
+    """
+    pair = (color, depth, info)
+    if (any(m.header.frame_id != "camera_down_optical_frame" for m in pair)
+            or any((m.height, m.width) != (info.height, info.width) for m in pair)):
+        raise Stop("camera_alignment")
+    k = np.array(info.k).reshape(3, 3)
+    bgr, z = pixels(color, "bgr8"), pixels(depth, "16UC1")
+    if np.any(info.d):
+        if info.distortion_model not in ("plumb_bob", "brown_conrady"):
+            raise Stop("unsupported_distortion")
+        maps = cv2.initUndistortRectifyMap(k, np.array(info.d), None, k,
+                                          (info.width, info.height), cv2.CV_32FC1)
+        bgr = cv2.remap(bgr, *maps, cv2.INTER_LINEAR)
+        z = cv2.remap(z, *maps, cv2.INTER_NEAREST)
+    return Frame(bgr, z, k, stamp(color))
 
 
 class ArmsAPI(Node):
