@@ -39,7 +39,9 @@ trap cleanup_nodes EXIT
 trap 'exit 130' INT TERM
 camera="$(ros2 pkg prefix g1_control)/lib/g1_control/camera_node"
 bridge="$(ros2 pkg prefix box_bridge)/lib/box_bridge"
-"$camera" --ros-args -p front_enabled:=false -p "down_serial:='$DOWN_SERIAL'" \
+# На Jetson поэлементные проверки массивов в Python ROS замедляют публикацию RGB-D.
+PYTHONOPTIMIZE=1 "$camera" --ros-args -p "fps:=${DOWN_FPS:-30}" \
+    -p front_enabled:=false -p "down_serial:='$DOWN_SERIAL'" \
     >"$dir/camera.log" 2>&1 &
 pids+=("$!")
 "$bridge/box_hands" --ros-args -p "left_ip:=$LEFT_IP" -p "right_ip:=$RIGHT_IP" \
