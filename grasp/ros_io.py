@@ -43,6 +43,8 @@ def pixels(msg: Image, encoding: str) -> np.ndarray:
     if msg.encoding != encoding or len(msg.data) != msg.height * msg.step:
         raise Stop("image_format")
     data = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)
+    if encoding == "mono8":
+        return data[:, :msg.width].copy()
     if encoding == "bgr8":
         return data[:, :3 * msg.width].reshape(msg.height, msg.width, 3).copy()
     return data[:, :2 * msg.width].view(">u2" if msg.is_bigendian else "<u2").astype(float)
