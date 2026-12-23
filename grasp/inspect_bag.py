@@ -20,13 +20,17 @@ from .sensing import LiftTracker
 def main() -> None:
     """
     Вход: folder (Path) — каталог сеанса, samples (int) — число кадров.
+    conf (float) — минимальная уверенность YOLO для проверки записи.
     Выход: None. Печатает JSON и сохраняет маски в каталоге inspection.
     Описание функции: сопоставляет RGB-D по меткам ROS и ищет коробку на записи.
     """
     parser = argparse.ArgumentParser()
     parser.add_argument("folder", type=Path)
     parser.add_argument("--samples", type=int, default=10)
+    parser.add_argument("--conf", type=float, default=0.15)
     args = parser.parse_args()
+    if not 0 < args.conf <= 1:
+        parser.error("Порог должен быть больше 0 и не выше 1")
     out = args.folder / "inspection"
     out.mkdir(exist_ok=True)
     topics = ["image_raw", "depth/image_raw", "camera_info"]
@@ -39,10 +43,10 @@ def main() -> None:
             for name, index, key in conn.execute(query, paths):
                 frames.setdefault(key, {})[name] = (db, index)
     pairs = [row for row in frames.values() if len(row) == 3]
-    print(json.dumps({"matched": len(pairs), "unique_stamps": len(frames)}), flush=True)
+    print(json.dumps({"conf": args.conf, "matched": len(pairs), "unique_stamps": len(frames)}), flush=True)
     if not pairs or args.samples < 1:
         raise SystemExit("Нет кадров для анализа")
-    detector = Segmenter(DEFAULT_WEIGHTS, 0.35, "cpu")
+    detector = Segmenter(DEFAULT_WEIGHTS, args.conf, "cpu")
     for i in np.linspace(0, len(pairs)-1, min(args.samples, len(pairs)), dtype=int):
         messages = []
         for name, kind in zip(paths, (Image, Image, CameraInfo)):
