@@ -36,3 +36,22 @@ __pycache__/
 /bags/
 /datasets/
 .DS_Store
+
+# Локальная калибровка, записи камер и временные отчёты
+/calibration.local/
+/captures/
+/.cache/
+*.local.yml
+*.local.npz
+*.local.xml
+*.local.sh
+*.bag.active
+*.db3-wal
+*.db3-shm
+*.db3-journal
+*.mcap.active
+*.tmp
+*.swp
+*~
+/core
+/core.[0-9]*
