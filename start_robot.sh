@@ -11,10 +11,11 @@ if [[ -z ${ROS_DISTRO:-} ]]; then
     done
 fi
 source install/setup.bash
+if [[ -f .env.robot ]]; then source .env.robot; fi
 : "${DOWN_SERIAL:?Укажите DOWN_SERIAL нижней RealSense}"
 : "${LEFT_IP:?Укажите LEFT_IP левой кисти}"
 : "${RIGHT_IP:?Укажите RIGHT_IP правой кисти}"
-[[ $# == 0 || ( $# == 1 && $1 == --arms && -s limits.local.yaml ) ]] || {
+[[ $# == 0 || ( $# == 1 && ( $1 == --log || ( $1 == --arms && -s limits.local.yaml ) ) ) ]] || {
     echo 'Для --arms требуется limits.local.yaml' >&2
     exit 2
 }
@@ -26,6 +27,11 @@ git rev-parse HEAD > "$dir/revision"
 pids=()
 # Вход: нет. Выход: код завершения. Останавливает запущенные дочерние процессы.
 cleanup_nodes() {
+    if [[ -n ${recorder:-} ]]; then
+        kill -INT "$recorder" 2>/dev/null || true
+        wait "$recorder" || true
+        [[ -s "$dir/bag/metadata.yaml" ]] || echo "Проверьте $dir/recorder.log" >&2
+    fi
     for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
     wait || true
 }
@@ -39,6 +45,15 @@ pids+=("$!")
 "$bridge/box_hands" --ros-args -p "left_ip:=$LEFT_IP" -p "right_ip:=$RIGHT_IP" \
     >"$dir/hands.log" 2>&1 &
 pids+=("$!")
+if [[ ${1:-} == --log ]]; then
+    topics=(/camera/down/image_raw /camera/down/camera_info /camera/down/depth/image_raw
+            /lowstate /box/palms /box/mask /box/targets /arm_sdk /box/arm_status
+            /box/deadman /box/stop /box/handover /camera/error /rosout /tf /tf_static)
+    if [[ $ROS_DISTRO != humble ]]; then topics=(--topics "${topics[@]}"); fi
+    env --default-signal=INT ros2 bag record -s sqlite3 -o "$dir/bag" \
+        "${topics[@]}" < /dev/null >"$dir/recorder.log" 2>&1 &
+    recorder=$!
+fi
 if [[ ${1:-} == --arms ]]; then
     "$bridge/box_arms" --ros-args --params-file "$PWD/limits.local.yaml" \
         >"$dir/arms.log" 2>&1 &
