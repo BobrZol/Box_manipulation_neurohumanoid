@@ -1,5 +1,7 @@
 # Захват коробки двумя руками Unitree G1
 
+[Развёртывание на G1 и журналы прогона](DEPLOY.md)
+
 [Адаптивный захват и ROS 2](GRASP.md) · [Измерения по RGB-D](SUPPORTFRAME.md) · [Схема draw.io](docs/ros2.drawio)
 
 ![Топики и сервисы ROS 2 для захвата коробки](docs/ros2.png)
