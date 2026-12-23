@@ -23,7 +23,7 @@ python3 -c 'import rclpy, cv2, numpy, pyrealsense2' || {
     exit 1
 }
 paths=(ros external/neurohumanoid_ROS external/unitreeG1_action_API/src)
-packages=(g1_interfaces g1_control g1_robot_description service_interfaces box_bridge)
+packages=(g1_interfaces g1_control g1_robot_description g1_moveit_desc_ftp service_interfaces box_bridge)
 if ! ros2 pkg prefix unitree_hg >/dev/null 2>&1; then
     vendor=build/vendor/g1-sdk
     mkdir -p build/vendor
