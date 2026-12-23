@@ -241,6 +241,7 @@ class Session:
         self.start = self.api.get_state()[0]
         goals = self.layout.targets(Command())
         if not self.api.execute:
+            self.move.obstacles(self.layout, self.cfg, contact=False)
             path = self.move.approach(self.start, goals)
             print(json.dumps({"preview_only": True, "waypoints": len(path),
                               "time_s": self.api.now_s(),
