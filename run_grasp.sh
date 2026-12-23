@@ -2,7 +2,7 @@
 # На ноутбуке. Без аргументов только планирование. --log-only для наблюдения.
 set -eo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
-source /home/sasha/Documents/venv/bin/activate
+source "${BOX_VENV:-/home/sasha/Documents/venv}/bin/activate"
 case "${1:-}" in
     "") mode=(--mode plan) ;;
     --execute) mode=(--mode robot --execute) ;;
@@ -22,13 +22,13 @@ export ROS_LOG_DIR="$dir/ros"
 topics=(/camera/down/image_raw /camera/down/camera_info /camera/down/depth/image_raw
         /lowstate /box/palms /box/mask /box/targets /arm_sdk /box/arm_status
         /box/deadman /box/stop /box/handover /camera/error /rosout /tf /tf_static)
-ros2 bag record --disable-keyboard-controls -s sqlite3 -o "$dir/bag" \
+env --default-signal=INT ros2 bag record --disable-keyboard-controls -s sqlite3 -o "$dir/bag" \
     --topics "${topics[@]}" >"$dir/recorder.log" 2>&1 &
 recorder=$!
 # Вход: нет. Выход: статус процесса. Закрывает базу и сохраняет метаданные rosbag.
 finish_recording() {
     if kill -0 "$recorder" 2>/dev/null; then
-        kill -TERM "$recorder" 2>/dev/null || true
+        kill -INT "$recorder" 2>/dev/null || true
     fi
     wait "$recorder" || true
     [[ -s "$dir/bag/metadata.yaml" ]] || echo "Проверьте $dir/recorder.log" >&2
