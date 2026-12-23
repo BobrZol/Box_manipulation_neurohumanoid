@@ -37,7 +37,7 @@ class LiftTracker:
         if mask is None:
             if self.detector is None:
                 raise Stop("missing_detector")
-            mask, confidence = self.detector.predict(frame.bgr)
+            mask, confidence = self.detector.predict(frame.bgr, frame.depth_mm)
         mask = mask.astype(bool)
         if self.on_mask is not None:
             self.on_mask(frame, mask, confidence)
