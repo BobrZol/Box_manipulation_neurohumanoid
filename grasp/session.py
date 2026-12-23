@@ -243,6 +243,8 @@ class Session:
         if not self.api.execute:
             path = self.move.approach(self.start, goals)
             print(json.dumps({"preview_only": True, "waypoints": len(path),
+                              "time_s": self.api.now_s(),
+                              "approach_rad": [point[15:].tolist() for point in path],
                               "arm_goal_rad": path[-1][15:].tolist()}))
             return
 
