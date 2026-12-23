@@ -44,10 +44,10 @@ def main() -> None:
         return
     if not args.config:
         parser.error("Нужен калиброванный профиль --config")
-    from supportframe.records import DEFAULT_WEIGHTS, Segmenter
+    from supportframe.records import DEFAULT_WEIGHTS, G1_RED_GAIN, Segmenter
     from .session import run_ros
 
-    detector = Segmenter(args.weights or DEFAULT_WEIGHTS, 0.35, args.device)
+    detector = Segmenter(args.weights or DEFAULT_WEIGHTS, 0.35, args.device, G1_RED_GAIN)
     run_ros(args.config, args.execute, detector)
 
 
