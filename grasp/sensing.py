@@ -13,13 +13,15 @@ from .controller import Stop
 
 
 class LiftTracker:
-    def __init__(self, detector: Segmenter | None):
+    def __init__(self, detector: Segmenter | None, on_mask=None):
         """
         Вход: detector (Segmenter | None) — сегментатор или режим готовых масок.
+        on_mask (Callable | None) — передача исходной маски в журнал.
         Выход: None.
         Описание функции: создаёт трекер для неподвижной камеры над столом.
         """
         self.detector = detector
+        self.on_mask = on_mask
         self.box = None
         self.history = History()
 
@@ -31,11 +33,14 @@ class LiftTracker:
         """
         frame.validate()
         mask = frame.mask
+        confidence = None
         if mask is None:
             if self.detector is None:
                 raise Stop("missing_detector")
-            mask, _ = self.detector.predict(frame.bgr)
+            mask, confidence = self.detector.predict(frame.bgr)
         mask = mask.astype(bool)
+        if self.on_mask is not None:
+            self.on_mask(frame, mask, confidence)
         if mask[[0, -1]].any() or mask[:, [0, -1]].any():
             raise Rejected("truncated_box")
         rays = camera_rays(mask.shape, frame.k)
