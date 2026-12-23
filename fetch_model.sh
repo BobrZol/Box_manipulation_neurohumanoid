@@ -14,6 +14,9 @@ trap 'rm -r -- "$tmp"' EXIT
 if [[ -n ${1:-} ]]; then
     cp -- "$1" "$tmp/$name"
 else
+    if git lfs version >/dev/null 2>&1 && git lfs pull --include="$dir/$name" --exclude="" origin; then
+        if echo "$sha  $dir/$name" | sha256sum -c -; then exit 0; fi
+    fi
     kaggle kernels output "$ref" -p "$tmp" --page-size 100 --file-pattern '^best_single_model\.pt$'
 fi
 echo "$sha  $tmp/$name" | sha256sum -c -
