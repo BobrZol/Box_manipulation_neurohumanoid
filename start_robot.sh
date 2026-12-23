@@ -43,6 +43,9 @@ if [[ ${1:-} == --arms ]]; then
     "$bridge/box_arms" --ros-args --params-file "$PWD/limits.local.yaml" \
         >"$dir/arms.log" 2>&1 &
     pids+=("$!")
+    # Сбой камеры не должен автоматически завершать удерживающий руки мост.
+    wait "$!"
+    exit $?
 fi
 wait -n
 echo "Узел завершился. Проверьте $dir" >&2
