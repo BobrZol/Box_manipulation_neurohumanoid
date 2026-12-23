@@ -1,6 +1,20 @@
 # Захват коробки двумя руками Unitree G1
 
-[Развёртывание на G1 и журналы прогона](DEPLOY.md)
+[Что работает на G1 и что осталось откалибровать](docs/STATUS.md)
+
+## Скачать проект
+
+Для автоматической загрузки весов нужен установленный Git LFS.
+
+```bash
+git clone --recurse-submodules https://github.com/BobrZol/Box_manipulation_neurohumanoid.git
+cd Box_manipulation_neurohumanoid
+git lfs pull
+```
+
+Клонирование не запускает оборудование. Работающий G1 уже настроен. На новой машине потребуются зависимости и локальная калибровка.
+
+[Вариант с вычислениями на ноутбуке и разбор журналов](DEPLOY.md)
 
 [Адаптивный захват и ROS 2](GRASP.md) · [Измерения по RGB-D](SUPPORTFRAME.md) · [Схема draw.io](docs/ros2.drawio)
 
