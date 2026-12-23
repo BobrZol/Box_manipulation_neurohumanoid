@@ -11,7 +11,7 @@ from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import CameraInfo, Image
 
 from supportframe.geometry import Rejected
-from supportframe.records import DEFAULT_WEIGHTS, Segmenter
+from supportframe.records import DEFAULT_WEIGHTS, G1_RED_GAIN, Segmenter
 from .controller import Stop
 from .ros_io import aligned_frame, stamp
 from .sensing import LiftTracker
@@ -21,17 +21,19 @@ def main() -> None:
     """
     Вход: folder (Path) — каталог сеанса, samples (int) — число кадров.
     conf (float) — минимальная уверенность YOLO для проверки записи.
+    red_gain (float) — усиление красного канала для камеры G1.
     Выход: None. Печатает JSON и сохраняет маски в каталоге inspection.
     Описание функции: сопоставляет RGB-D по меткам ROS и ищет коробку на записи.
     """
     parser = argparse.ArgumentParser()
     parser.add_argument("folder", type=Path)
     parser.add_argument("--samples", type=int, default=10)
-    parser.add_argument("--conf", type=float, default=0.15)
+    parser.add_argument("--conf", type=float, default=0.35)
+    parser.add_argument("--red-gain", type=float, default=G1_RED_GAIN)
     args = parser.parse_args()
     if not 0 < args.conf <= 1:
         parser.error("Порог должен быть больше 0 и не выше 1")
-    out = args.folder / "inspection"
+    out = args.folder / "inspection" / f"red-{args.red_gain}-conf-{args.conf}"
     out.mkdir(exist_ok=True)
     topics = ["image_raw", "depth/image_raw", "camera_info"]
     paths = ["/camera/down/" + name for name in topics]
@@ -43,10 +45,12 @@ def main() -> None:
             for name, index, key in conn.execute(query, paths):
                 frames.setdefault(key, {})[name] = (db, index)
     pairs = [row for row in frames.values() if len(row) == 3]
-    print(json.dumps({"conf": args.conf, "matched": len(pairs), "unique_stamps": len(frames)}), flush=True)
+    settings = {"red_gain": args.red_gain, "conf": args.conf,
+                "matched": len(pairs), "unique_stamps": len(frames)}
+    print(json.dumps(settings), flush=True)
     if not pairs or args.samples < 1:
         raise SystemExit("Нет кадров для анализа")
-    detector = Segmenter(DEFAULT_WEIGHTS, args.conf, "cpu")
+    detector = Segmenter(DEFAULT_WEIGHTS, args.conf, "cpu", args.red_gain)
     for i in np.linspace(0, len(pairs)-1, min(args.samples, len(pairs)), dtype=int):
         messages = []
         for name, kind in zip(paths, (Image, Image, CameraInfo)):
@@ -56,16 +60,18 @@ def main() -> None:
             messages.append(deserialize_message(data, kind))
         color, depth, info = messages
         result = {"frame": int(i), "stamp": stamp(color)}
+        detector.scores = []
         try:
             frame = aligned_frame(color, depth, info)
-            mask, confidence = detector.predict(frame.bgr)
-            result["confidence"] = float(confidence)
+            mask, confidence = detector.predict(frame.bgr, frame.depth_mm)
+            result.update(confidence=confidence, merged=len(detector.scores) == 2)
             cv2.imwrite(str(out / f"{i}.png"), mask.astype(np.uint8) * 255)
             frame.mask = mask
             box = LiftTracker(None).acquire(frame)
             result.update(center_mm=box.center.tolist(), size_mm=box.size.tolist())
         except (Rejected, Stop) as error:
             result["rejected"] = str(error)
+        result["scores"] = detector.scores
         print(json.dumps(result), flush=True)
 
 
