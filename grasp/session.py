@@ -10,6 +10,8 @@ import numpy as np
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from std_msgs.msg import Bool
+from sensor_msgs.msg import Image
+from rclpy.qos import qos_profile_sensor_data
 
 from supportframe.records import Segmenter
 
@@ -74,9 +76,27 @@ class Session:
         self.limits = validate(cfg, api.execute)
         self.move = MoveIt(api)
         self.dyn = Dynamics(URDF, cfg)
-        self.vision = LiftTracker(detector)
+        self.masks = api.create_publisher(Image, "/box/mask", qos_profile_sensor_data)
+        self.vision = LiftTracker(detector, self.log_mask)
         self.tactile = None
         self.layout = None
+
+    def log_mask(self, frame, mask: np.ndarray, confidence: float | None) -> None:
+        """
+        Вход: frame (Frame) — кадр, mask (ndarray) — маска, confidence (float | None) — оценка сети.
+        Выход: None.
+        Описание функции: публикует фактическую маску с временем исходной камеры.
+        """
+        msg = Image()
+        ns = round(frame.time_s * 1e9)
+        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(ns, 10**9)
+        msg.header.frame_id = "camera_down_optical_frame"
+        msg.height, msg.width = mask.shape
+        msg.encoding, msg.step = "mono8", msg.width
+        msg.data = (mask.astype(np.uint8) * 255).tobytes()
+        self.masks.publish(msg)
+        print(json.dumps({"time_s": frame.time_s, "confidence": confidence,
+                          "mask_pixels": int(mask.sum())}), flush=True)
 
     def acquire(self) -> None:
         """
@@ -104,7 +124,8 @@ class Session:
             raise Stop("table_calibration")
         if box.opened and np.any(np.asarray(self.cfg["flap_keepout_mm"])[:2] < box.size[:2]):
             raise Stop("flap_clearance")
-        print(json.dumps({"center_pelvis_mm": self.layout.center.tolist(),
+        print(json.dumps({"time_s": frame.time_s, "axes_pelvis": self.layout.axes.tolist(),
+                          "center_pelvis_mm": self.layout.center.tolist(),
                           "dimensions_mm": box.size.tolist(), "open": box.opened}))
 
     def zero(self) -> None:
@@ -232,9 +253,12 @@ class Session:
         self.zero()
         self.move.obstacles(self.layout, self.cfg, contact=False)
         path = self.move.approach(self.start, goals)
+        print(json.dumps({"time_s": self.api.now_s(), "phase": "planned",
+                          "approach_rad": [point[15:].tolist() for point in path]}), flush=True)
         dz = self.vision.track(self.api.camera.get_frame())
         if abs(dz) > self.limits.slip_mm:
             raise Stop("box_moved_before_start")
+        print(json.dumps({"time_s": self.api.now_s(), "phase": "follow"}), flush=True)
         self.follow(path)
         self.move.obstacles(self.layout, self.cfg, contact=True)
         success = self.loop(path[-1])
@@ -278,10 +302,12 @@ def run_ros(path: Path, execute: bool, detector: Segmenter) -> None:
     thread.start()
     try:
         Session(api, cfg, detector).run()
-    except BaseException:
+    except BaseException as exc:
         if rclpy.ok():
             api.stop()
             sleep(0.05)
+        print(json.dumps({"time_s": api.now_s() if rclpy.ok() else None,
+                          "fault": str(exc)}), flush=True)
         raise
     finally:
         executor.shutdown()
