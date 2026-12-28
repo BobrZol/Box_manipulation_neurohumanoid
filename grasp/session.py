@@ -1,320 +1,426 @@
-"""Сеанс ROS 2 с подготовкой подхода и обратной связью."""
+"""Последовательная работа G1. Единицы расстояний — мм, времени — секунды."""
 
 import json
-from dataclasses import asdict
-from pathlib import Path
-from threading import Thread
+import os
+import select
+import sys
 from time import monotonic, sleep
 
+import cv2
 import numpy as np
-import rclpy
-from rclpy.executors import SingleThreadedExecutor
-from std_msgs.msg import Bool
 from sensor_msgs.msg import Image
-from rclpy.qos import qos_profile_sensor_data
 
-from supportframe.records import Segmenter
-
-from .controller import Command, Grasp, Limits, Sample, Stop
+from supportframe.geometry import Rejected
+from supportframe.records import Segmenter, DEFAULT_WEIGHTS, G1_RED_GAIN
+from .controller import Skin, Stop, correction
+from .bridge import Bridge
+from .display import draw, Viewer
 from .moveit import MoveIt
-from .robot import Dynamics, Layout, rotation
-from .ros_io import ArmsAPI
-from .sensing import LiftTracker, Tactile
-
-URDF = (Path(__file__).resolve().parents[1] / "external/unitreeG1_action_API/src"
-        / "g1_robot_description/urdf/g1_29dof_rev_1_0_with_inspire_hand_FTP.urdf")
-
-
-def validate(cfg: dict, execute: bool) -> Limits:
-    """
-    Вход: cfg (dict) — профиль робота, execute (bool) — разрешение записи.
-    Выход: Limits — проверенные пределы.
-    Описание функции: блокирует физический запуск без измеренных параметров.
-    """
-    if execute and cfg["commissioned"] is not True:
-        raise Stop("uncommissioned")
-    rotation(cfg["camera_rotation"])
-    for index in range(2):
-        rotation(cfg["contact_R_ee"][index])
-    for key, shape in (("camera_xyz_mm", (3,)), ("contact_from_ee_mm", (2, 3)),
-                       ("table_center_mm", (3,)), ("table_size_mm", (3,)),
-                       ("flap_keepout_mm", (3,)), ("tau_bias_nm", (14,))):
-        data = np.asarray(cfg[key], float)
-        if data.shape != shape or not np.isfinite(data).all():
-            raise Stop(key)
-    if min(*cfg["table_size_mm"], *cfg["flap_keepout_mm"]) <= 0:
-        raise Stop("workspace_size")
-    pos = np.asarray(cfg["open_positions"])
-    if pos.shape != (2, 6) or pos.dtype.kind not in "iu" or pos.min() < 0 or pos.max() > 2000:
-        raise Stop("open_positions")
-    pad = cfg["palm"]
-    if len(pad["gains"]) != 2 or not 1 <= pad["min_cells"] <= 112:
-        raise Stop("palm_calibration")
-    values = [cfg[key] for key in ("position_tolerance", "max_speed_rad_s", "min_face_mm",
-                                   "max_mismatch_mm", "contact_allowance_mm", "min_singular_m",
-                                   "max_residual_nm", "max_disagreement_n")]
-    values.extend([*pad["gains"], pad["threshold"], pad["peak"]])
-    if not all(np.isfinite(x) and x > 0 for x in values) or pad["peak"] <= pad["threshold"]:
-        raise Stop("invalid_calibration")
-    limits = Limits(**cfg["limits"])
-    if (cfg["max_speed_rad_s"] > 1 or cfg["max_mismatch_mm"] >= limits.clearance_mm
-            or cfg["contact_allowance_mm"] >= limits.clearance_mm
-            or limits.max_compression_mm >= limits.clearance_mm
-            or limits.max_gap_s >= 0.25):
-        raise Stop("invalid_motion_limits")
-    return limits
+from .robot import Dynamics, Layout, URDF
+from .sensing import Tracker, observe
 
 
 class Session:
-    def __init__(self, api: ArmsAPI, cfg: dict, detector: Segmenter):
+    def __init__(self, api, args):
         """
-        Вход: api (ArmsAPI) — клиент, cfg (dict) — профиль, detector (Segmenter) — YOLOE.
+        Вход: api (ArmsAPI) — ROS, args (Namespace) — настройки запуска.
         Выход: None.
-        Описание функции: собирает модули вокруг одного источника калибровки.
+        Описание функции: создаёт общий контур всех стадий и журнал команд.
         """
-        self.api, self.cfg = api, cfg
-        self.limits = validate(cfg, api.execute)
+        self.api, self.args = api, args
+        self.dyn = Dynamics(URDF)
         self.move = MoveIt(api)
-        self.dyn = Dynamics(URDF, cfg)
-        self.masks = api.create_publisher(Image, "/box/mask", qos_profile_sensor_data)
-        self.vision = LiftTracker(detector, self.log_mask)
-        self.tactile = None
-        self.layout = None
+        self.detector = Segmenter(DEFAULT_WEIGHTS, args.conf, "cpu", G1_RED_GAIN)
+        self.publisher = api.create_publisher(Image, "/box/mask", 1)
+        self.phase = "vision"
+        self.target = args.signal
+        self.z = 0.
+        self.log = (args.out / "control.jsonl").open("w", buffering=1)
+        self.last_scan = -1.
+        self.last_frame = None
+        self.active = False
+        self.sensors = int(os.environ.get("BOX_SENSOR_PID", "0"))
+        self.bridge = Bridge(api, args) if api.execute else None
 
-    def log_mask(self, frame, mask: np.ndarray, confidence: float | None) -> None:
+    def event(self, **fields):
         """
-        Вход: frame (Frame) — кадр, mask (ndarray) — маска, confidence (float | None) — оценка сети.
+        Вход: fields (dict) — измерения или смена стадии.
         Выход: None.
-        Описание функции: публикует фактическую маску с временем исходной камеры.
+        Описание функции: пишет JSONL по времени ROS.
         """
-        msg = Image()
-        ns = round(frame.time_s * 1e9)
-        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(ns, 10**9)
+        row = dict(t=self.api.now_s(), phase=self.phase, **fields)
+        self.log.write(json.dumps(row, allow_nan=False) + "\n")
+        if "q" not in fields:
+            print(row, flush=True)
+
+    def capture(self):
+        """
+        Вход: self (Session) — камера и сегментатор.
+        Выход: Scene — согласованная с FK пара плоскостей.
+        Описание функции: записывает исходник, маску, панель и численные оси.
+        """
+        frame = self.api.camera.get_frame(5.)
+        self.last_frame = frame
+        self.dyn.update(self.api.joints(frame.time_s))
+        pose = self.dyn.camera()
+        mask, score = self.detector.predict(frame.bgr, frame.depth_mm)
+        msg = Image(height=mask.shape[0], width=mask.shape[1], step=mask.shape[1],
+                    encoding="mono8", data=(mask.astype(np.uint8)*255).tobytes())
         msg.header.frame_id = "camera_down_optical_frame"
-        msg.height, msg.width = mask.shape
-        msg.encoding, msg.step = "mono8", msg.width
-        msg.data = (mask.astype(np.uint8) * 255).tobytes()
-        self.masks.publish(msg)
-        print(json.dumps({"time_s": frame.time_s, "confidence": confidence,
-                          "mask_pixels": int(mask.sum())}), flush=True)
+        msg.header.stamp.sec = int(frame.time_s)
+        msg.header.stamp.nanosec = int((frame.time_s-int(frame.time_s))*1e9)
+        self.publisher.publish(msg)
+        frame.mask = mask
+        scene = observe(frame, pose, mask, score)
+        self.event(**scene.report())
+        self.show(draw(scene))
+        return scene
 
-    def acquire(self) -> None:
+    def show(self, image: np.ndarray):
         """
-        Вход: self (Session) — сеанс с работающей камерой.
+        Вход: image (ndarray) — панель BGR.
         Выход: None.
-        Описание функции: проверяет устойчивость нескольких измерений и положение стола.
+        Описание функции: сохраняет кадр и обновляет браузер.
         """
-        previous = None
-        for _ in range(4):
-            frame = self.api.camera.get_frame(5.)
-            box = self.vision.acquire(frame)
-            if previous is not None and (
-                np.linalg.norm(box.center - previous.center) > self.limits.slip_mm
-                or np.max(np.abs(box.size - previous.size)) > 5
-                or box.opened != previous.opened
-                or abs(box.axes[:, 0] @ previous.axes[:, 0]) < 0.995
-            ):
-                raise Stop("unstable_box")
-            previous = box
-        self.layout = Layout(box, self.cfg, self.limits.clearance_mm)
-        base = self.layout.center - self.layout.up * box.size[2] / 2
-        relative = base - self.cfg["table_center_mm"]
-        half = np.asarray(self.cfg["table_size_mm"]) / 2
-        if abs(relative[2] - half[2]) > 10 or np.any(np.abs(relative[:2]) > half[:2]):
-            raise Stop("table_calibration")
-        if box.opened and np.any(np.asarray(self.cfg["flap_keepout_mm"])[:2] < box.size[:2]):
-            raise Stop("flap_clearance")
-        print(json.dumps({"time_s": frame.time_s, "axes_pelvis": self.layout.axes.tolist(),
-                          "center_pelvis_mm": self.layout.center.tolist(),
-                          "dimensions_mm": box.size.tolist(), "open": box.opened}))
+        ok, jpg = cv2.imencode(".jpg", image)
+        if not ok:
+            raise Stop("jpeg")
+        Viewer.jpeg = jpg.tobytes()
+        (self.args.out / f"{self.last_frame.time_s:.6f}.jpg").write_bytes(Viewer.jpeg)
 
-    def zero(self) -> None:
+    def vision(self):
         """
-        Вход: self (Session) — сеанс с раскрытыми свободными ладонями.
+        Вход: self (Session) — наблюдатель без команд.
         Выход: None.
-        Описание функции: получает отдельные исходные отсчёты и проверяет связь.
+        Описание функции: обновляет панель и явно показывает причины отказа.
         """
-        start = self.api.now_s()
-        deadline = monotonic() + 3.
-        while monotonic() < deadline:
-            with self.api.lock:
-                rows = [v for t, v in self.api.pads if t >= start]
-            if len(rows) >= 25:
-                self.tactile = Tactile(np.stack(rows), **self.cfg["palm"])
-                return
-            sleep(0.02)
-        raise Stop("tactile_timeout")
-
-    def free(self) -> np.ndarray:
-        """
-        Вход: self (Session) — текущая подготовка к хвату.
-        Выход: ndarray — измеренная поза.
-        Описание функции: отклоняет касание до начала сближения.
-        """
-        q, _, _, raw = self.api.get_state()
-        pads = self.tactile.read(raw, self.api.now_s())
-        if any(contact or force >= self.limits.preload_n for contact, force, _ in pads):
-            raise Stop("unexpected_contact")
-        if np.max(np.abs(q[:15] - self.start[:15])) > 0.025:
-            raise Stop("base_moved")
-        return q
-
-    def follow(self, path: list[np.ndarray]) -> None:
-        """
-        Вход: path (list[ndarray]) — проверенные точки MoveIt.
-        Выход: None.
-        Описание функции: передаёт траекторию подвода с ограничением скорости.
-        """
-        deadline = monotonic() + 3
-        while self.api.status[0] != "active":
-            if monotonic() > deadline or np.max(np.abs(self.free() - self.start)) > 0.018:
-                raise Stop("arming_failed")
-            self.api.send(self.start, self.dyn.update(self.start))
-            sleep(0.02)
-        for start, end in zip(path, path[1:]):
-            delta = end - start
-            duration = max(0.02, np.max(np.abs(delta)) / self.cfg["max_speed_rad_s"])
-            steps = int(np.ceil(duration / 0.02))
-            for n in range(1, steps + 1):
-                target = start + delta * (n / steps)
-                q = self.free()
-                if np.max(np.abs(q[15:] - target[15:])) > 0.08:
-                    raise Stop("approach_tracking")
-                self.api.send(target, self.dyn.update(q))
-                sleep(0.02)
-        for _ in range(15):
-            self.api.send(path[-1], self.dyn.update(self.free()))
-            sleep(0.02)
-
-    def loop(self, initial: np.ndarray) -> bool:
-        """
-        Вход: initial (ndarray) — цель в конце подвода.
-        Выход: bool — достигнут ли заданный подъём с удержанием и возвратом.
-        Описание функции: синхронизирует обратную связь и передаёт короткие парные цели.
-        """
-        grasp = Grasp(self.limits)
-        previous = initial
-        first = True
         while True:
-            frame = self.api.camera.get_frame()
-            dz = self.vision.track(frame)
-            q, dq, tau, raw = self.api.get_state(frame.time_s)
-            if (np.max(np.abs(q[:15] - self.start[:15])) > 0.025
-                    or np.max(np.abs(dq[15:])) > self.cfg["max_speed_rad_s"]):
-                raise Stop("not_quasistatic")
-            gravity = self.dyn.update(q)
-            pads = self.tactile.read(raw, frame.time_s)
-            left, right = self.dyn.observe(self.layout, tau, pads)
-            if first:
-                if left.contact or right.contact:
-                    raise Stop("pregrasp_contact")
-                if max(abs(left.inward_mm), abs(right.inward_mm), abs(left.height_mm),
-                       abs(right.height_mm), abs(dz)) > self.cfg["max_mismatch_mm"]:
-                    raise Stop("pregrasp_mismatch")
-                first = False
-            sample = Sample(frame.time_s, left, right, dz)
-            if self.api.status[0] != "active":
-                raise Stop("bridge_not_active")
-            cmd = grasp.step(sample)
-            print(json.dumps({"sample": asdict(sample), "command": asdict(cmd),
-                              "slip_mm": grasp.slip, "mu_est": grasp.friction,
-                              "load_n": grasp.load, "success": grasp.success},
-                             allow_nan=False), flush=True)
-            if cmd.phase == "done":
-                return grasp.success
-            target = self.move.solve(previous, self.layout.targets(cmd))
-            if np.max(np.abs(target - previous)) > 0.035:
-                raise Stop("ik_jump")
-            self.move.check((previous + target) / 2)
-            if not 0 <= self.api.now_s() - frame.time_s <= self.limits.max_gap_s:
-                raise Stop("late_command")
-            self.api.send(target, gravity)
-            previous = target
+            try:
+                self.capture()
+            except (Rejected, Stop) as exc:
+                self.event(rejected=str(exc))
+                if self.last_frame is not None:
+                    image = self.last_frame.bgr.copy()
+                    mask = self.last_frame.mask
+                    if mask is not None:
+                        image[mask] = image[mask]*.6 + [10, 65, 95]
+                    cv2.putText(image, str(exc), (20, 45), 0, .8, (0, 80, 255), 2)
+                    self.show(image)
+                if self.args.once:
+                    raise
+            if self.args.once:
+                return
 
-    def run(self) -> None:
+    def prepare(self):
         """
-        Вход: self (Session) — созданный сеанс.
+        Вход: self (Session) — конфигурация подхода.
+        Выход: list — полная траектория до разведённых ладоней.
+        Описание функции: ищет наибольший доступный размах в заданном диапазоне.
+        """
+        for client in (self.move.plan, self.move.valid, self.move.ik, self.move.scene):
+            if not client.wait_for_service(timeout_sec=60):
+                raise Stop(client.srv_name)
+        self.scene = self.capture()
+        self.layout = Layout(self.scene, self.args)
+        if self.api.execute:
+            self.start = self.api.get_state()[0]
+        else:
+            self.start = self.api.joints(self.api.now_s())
+        self.move.obstacles(self.layout, contact=False)
+        self.move.check(self.start)
+        minimum = self.layout.width + 60
+        spans = np.arange(self.args.span, minimum, -20.)
+        for span in np.append(spans, minimum):
+            self.gaps = np.full(2, span/2)
+            try:
+                retreat = self.args.depth/2 + 70
+                path = self.move.approach(self.start, self.layout.targets(self.gaps, 0., retreat))
+                for r in np.linspace(retreat, 0, int(np.ceil(retreat/4))+1)[1:]:
+                    end = self.move.solve(path[-1], self.layout.targets(self.gaps, 0., r))
+                    delta = np.max(abs(end - path[-1]))
+                    if delta > .12:
+                        raise Stop("discontinuous_approach")
+                    for q in np.linspace(path[-1], end, max(2, int(np.ceil(delta/.012))+1))[1:]:
+                        self.move.check(q)
+                        path.append(q)
+            except Stop as exc:
+                self.event(span_mm=span, unavailable=str(exc))
+                continue
+            self.event(span_mm=span, center_mm=self.layout.center.tolist(), points=len(path),
+                       width_mm=self.layout.width,
+                       goals_mm=[(1000*p).tolist() for p, _ in self.layout.targets(self.gaps, 0.)])
+            np.save(self.args.out / "approach.npy", path)
+            return path
+        raise Stop("no_reachable_span")
+
+    def sample(self):
+        """
+        Вход: self (Session) — датчики и допуск.
+        Выход: tuple — q, контакт, S и шаг времени.
+        Описание функции: принимает только новый скан, проверяет перегрузку и положение.
+        """
+        if self.sensors:
+            os.kill(self.sensors, 0)
+        self.api.guard()
+        deadline = monotonic()+.12
+        while not self.api.pads or self.api.pads[-1][0] <= self.last_scan:
+            if monotonic() > deadline:
+                raise Stop("no_new_scan")
+            sleep(.002)
+        t = self.api.pads[-1][0]
+        q, _, _, raw = self.api.get_state(t)
+        dt = min(t-self.last_scan, .06)
+        self.last_scan = t
+        contact, signal = self.skin.read(raw)
+        if np.any(signal >= self.args.cap):
+            self.event(overload=signal.tolist())
+            raise Stop("S_limit")
+        if self.phase != "carry" and np.max(abs(q[:15]-self.start[:15])) > .04:
+            raise Stop("base_moved")
+        if np.max(abs(q[15:]-self.goal[15:])) > .075:
+            raise Stop("tracking")
+        self.event(q=q.tolist(), goal=self.goal[15:].tolist(), scan=t, S=signal.tolist(),
+                   contact=contact.tolist(), target=self.target, z=self.z, gaps=self.gaps.tolist())
+        return q, contact, signal, dt
+
+    def spread(self, path: list):
+        """
+        Вход: path (list) — проверенный путь.
         Выход: None.
-        Описание функции: отделяет предварительную проверку IK от аппаратного выполнения.
+        Описание функции: раскрывает кисти, измеряет фон и выполняет плавный подход.
         """
-        self.acquire()
-        self.start = self.api.get_state()[0]
-        goals = self.layout.targets(Command())
-        if not self.api.execute:
-            self.move.obstacles(self.layout, self.cfg, contact=False)
-            path = self.move.approach(self.start, goals)
-            print(json.dumps({"preview_only": True, "waypoints": len(path),
-                              "time_s": self.api.now_s(),
-                              "approach_rad": [point[15:].tolist() for point in path],
-                              "arm_goal_rad": path[-1][15:].tolist()}))
-            return
-
+        self.phase = "spread"
+        if np.max(abs(self.api.get_state()[0]-self.start)) > .018:
+            raise Stop("pose_changed")
+        self.api.guard()
         if self.api.status[0] != "idle":
             raise Stop("bridge_busy")
-        self.free_before_open()
-        self.api.open_hands(self.cfg["open_positions"], self.cfg["position_tolerance"])
-        self.zero()
-        self.move.obstacles(self.layout, self.cfg, contact=False)
-        path = self.move.approach(self.start, goals)
-        print(json.dumps({"time_s": self.api.now_s(), "phase": "planned",
-                          "approach_rad": [point[15:].tolist() for point in path]}), flush=True)
-        dz = self.vision.track(self.api.camera.get_frame())
-        if abs(dz) > self.limits.slip_mm:
-            raise Stop("box_moved_before_start")
-        print(json.dumps({"time_s": self.api.now_s(), "phase": "follow"}), flush=True)
-        self.follow(path)
-        self.move.obstacles(self.layout, self.cfg, contact=True)
-        success = self.loop(path[-1])
-        self.api.handover.publish(Bool(data=True))
-        deadline = monotonic() + 0.2
-        while self.api.status[0] != "handover":
-            if monotonic() > deadline:
-                raise Stop("handover_not_confirmed")
-            sleep(0.01)
-        deadline = monotonic() + 1.5
-        while self.api.status[0] != "released":
-            if monotonic() > deadline:
-                raise Stop("handover_incomplete")
-            sleep(0.02)
-        print(json.dumps({"completed": True, "lift_success": success}))
+        # POS_SET=0 — раскрытие RH56DFTP.
+        self.api.open_hands([[0]*6, [0]*6], 50)
+        sleep(.4)
+        with self.api.lock:
+            self.api.pads.clear()
+        sleep(1.4)
+        with self.api.lock:
+            if len(self.api.pads) < 20:
+                raise Stop("short_baseline")
+            raw = np.stack([p for _, p in self.api.pads])
+        self.skin = Skin(raw, self.args.tau, self.args.k)
+        if np.any(self.skin.noise >= self.target * .6):
+            raise Stop("baseline_noise")
+        np.save(self.args.out / "baseline.npy", raw)
+        # Проверяем сцену повторно после длительного планирования.
+        current_scene = self.capture()
+        current = Layout(current_scene, self.args)
+        if (np.linalg.norm(current.center - self.layout.center) > 10 or
+                current.side @ self.layout.side < .998 or
+                abs(current.width-self.layout.width) > 12):
+            raise Stop("scene_changed")
+        self.scene = current_scene
+        self.goal = self.start.copy()
+        deadline = monotonic()+4
+        while self.api.status[0] != "active":
+            q, touch, _, _ = self.sample()
+            if touch.any() or np.max(abs(q-self.start)) > .018 or monotonic() > deadline:
+                raise Stop("arming")
+            self.api.send(self.goal, self.dyn.update(q))
+            self.active = True
+        for end in path[1:]:
+            steps = max(1, int(np.ceil(np.max(abs(end-self.goal)) / .007)))
+            for point in np.linspace(self.goal, end, steps+1)[1:]:
+                q, touch, _, _ = self.sample()
+                if touch.any():
+                    raise Stop("early_contact")
+                self.goal = point
+                self.api.send(point, self.dyn.update(q))
 
-    def free_before_open(self) -> None:
+    def step(self, q: np.ndarray, delta: np.ndarray, dz: float = 0.):
         """
-        Вход: self (Session) — аппаратный сеанс перед раскрытием.
+        Вход: q (ndarray) — энкодеры, delta (ndarray) — сведение, dz (float) — подъём, мм.
         Выход: None.
-        Описание функции: исключает открытие кистей при изменении позы или движении.
+        Описание функции: проверяет ход, IK и скачки до отправки пары целей.
         """
-        q, dq, _, _ = self.api.get_state()
-        if np.max(np.abs(q - self.start)) > 0.018 or np.max(np.abs(dq[15:])) > 0.05:
-            raise Stop("not_at_rest")
+        self.gaps -= delta
+        self.z += dz
+        if np.any(self.gaps < self.layout.width/2 - 10) or np.any(self.gaps > self.args.span/2+1):
+            raise Stop("search_limit")
+        if hasattr(self, "at_contact") and np.any(abs(self.gaps-self.at_contact) > 6):
+            raise Stop("compression_limit")
+        if delta.any() or dz:
+            seed = self.goal.copy()
+            seed[:15] = q[:15]
+            goal = self.move.solve(seed, self.layout.targets(self.gaps, self.z))
+            if np.max(abs(goal[15:]-self.goal[15:])) > .025:
+                raise Stop("ik_jump")
+            self.goal = goal
+        self.api.send(self.goal, self.dyn.update(q))
 
+    def close(self):
+        """
+        Вход: self (Session) — разведённые руки.
+        Выход: None.
+        Описание функции: останавливает каждую ладонь независимо, ждёт три парных скана.
+        """
+        # До первого бокового движения проверяем, что подход действительно закончен.
+        q = self.api.get_state()[0]
+        self.dyn.update(q)
+        goals = self.layout.targets(self.gaps, 0.)
+        error = self.dyn.palms() - 1000*np.array([g[0] for g in goals])
+        if np.max(np.linalg.norm(error, axis=1)) > 15:
+            raise Stop("approach_incomplete")
+        self.phase = "close"
+        self.move.obstacles(self.layout, contact=True)
+        deadline = monotonic()+self.args.span/10+5
+        count = 0
+        while monotonic() < deadline:
+            q, contact, _, dt = self.sample()
+            self.step(q, (~contact).astype(float)*6*dt)
+            count = count+1 if contact.all() else 0
+            if count >= 3:
+                self.at_contact = self.gaps.copy()
+                self.event(contact_mm=self.gaps.tolist())
+                return
+        raise Stop("contact_timeout")
 
-def run_ros(path: Path, execute: bool, detector: Segmenter) -> None:
-    """
-    Вход: path (Path) — профиль, execute (bool) — аппаратный допуск, detector (Segmenter) — сеть.
-    Выход: None.
-    Описание функции: запускает ROS-обмен и фиксирует отказ при прерывании движения.
-    """
-    cfg = json.loads(path.read_text(encoding="utf-8"))
-    validate(cfg, execute)
-    rclpy.init(args=[])
-    api = ArmsAPI(execute)
-    executor = SingleThreadedExecutor()
-    executor.add_node(api)
-    thread = Thread(target=executor.spin, daemon=True)
-    thread.start()
-    try:
-        Session(api, cfg, detector).run()
-    except BaseException as exc:
-        if rclpy.ok():
-            api.stop()
-            sleep(0.05)
-        print(json.dumps({"time_s": api.now_s() if rclpy.ok() else None,
-                          "fault": str(exc)}), flush=True)
-        raise
-    finally:
-        executor.shutdown()
-        thread.join(timeout=1)
-        api.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+    def regulate(self, dz: float = 0.):
+        """
+        Вход: dz (float) — желаемое изменение высоты, мм.
+        Выход: tuple — две суммы и текущий контакт.
+        Описание функции: поддерживает S на обеих кистях с ограничением скорости подъёма.
+        """
+        q, contact, signal, dt = self.sample()
+        if not contact.all():
+            raise Stop("contact_lost")
+        self.step(q, correction(signal, self.target, dt), np.clip(dz, -12*dt, 12*dt))
+        return signal, contact
+
+    def squeeze(self):
+        """
+        Вход: self (Session) — контакт обеих рук.
+        Выход: None.
+        Описание функции: ждёт стабилизации отклика обеих кистей в пределах 15%.
+        """
+        self.phase = "squeeze"
+        deadline = monotonic()+8
+        count = 0
+        while monotonic() < deadline:
+            signal, _ = self.regulate()
+            count = count+1 if np.max(abs(signal-self.target)) <= .15*self.target else 0
+            if count >= 4:
+                return
+        raise Stop("squeeze_timeout")
+
+    def lift(self):
+        """
+        Вход: self (Session) — контакт, целевой отклик и предел попыток.
+        Выход: None.
+        Описание функции: сверяет LK с измеренной FK и при проскальзывании возвращает руки.
+        """
+        for attempt in range(1, self.args.attempts+1):
+            self.squeeze()
+            frame = self.api.camera.get_frame()
+            self.dyn.update(self.api.joints(frame.time_s))
+            start = self.dyn.palms() @ self.scene.up
+            tracker = Tracker(self.scene, frame, self.dyn.camera())
+            self.phase = "probe"
+            settled = 0
+            deadline = monotonic()+self.args.lift/6+6
+            passed = False
+            while monotonic() < deadline:
+                height = self.args.lift if passed else self.args.probe
+                self.regulate(height-self.z)
+                frame = self.api.camera.get_frame(.1)
+                self.dyn.update(self.api.joints(frame.time_s))
+                hand = self.dyn.palms() @ self.scene.up - start
+                box = tracker.track(frame, self.dyn.camera())
+                mismatch = float(np.max(abs(hand-box)))
+                self.event(attempt=attempt, time_s=frame.time_s, box_mm=box,
+                           hands_mm=hand.tolist(), error_mm=mismatch)
+                if abs(hand[0]-hand[1]) > self.args.epsilon:
+                    raise Stop("uneven_lift")
+                if mismatch >= self.args.epsilon:
+                    break
+                reached = min(hand) >= height-self.args.epsilon and box >= height-self.args.epsilon
+                settled = settled+1 if reached and self.z >= height-.01 else 0
+                if settled >= 3:
+                    if passed:
+                        self.phase = "carry"
+                        self.event(holding=self.target)
+                        return
+                    self.phase, passed, settled = "lift", True, 0
+            else:
+                raise Stop("lift_timeout")
+            self.phase = "return"
+            while self.z > .01:
+                self.regulate(-self.z)
+            # Не повышаем S до подтверждения возврата в исходное положение.
+            for _ in range(4):
+                self.regulate()
+            frame = self.api.camera.get_frame()
+            self.dyn.update(self.api.joints(frame.time_s))
+            if np.max(abs(self.dyn.palms() @ self.scene.up - start)) > self.args.epsilon:
+                raise Stop("return_tracking")
+            if attempt == self.args.attempts or self.target+self.args.increment >= self.args.cap:
+                raise Stop("retry_limit")
+            self.target += self.args.increment
+            self.event(next_target=self.target)
+
+    def confirm(self, action: str, details: dict):
+        """
+        Вход: action (str) — следующая стадия, details (dict) — параметры перехода.
+        Выход: None.
+        Описание функции: принимает явное подтверждение в терминале, продолжая опрос кистей.
+        """
+        if self.active:
+            q, _, _, raw = self.api.get_state()
+            self.dyn.update(q)
+            details["palms_mm"] = self.dyn.palms().round(1).tolist()
+            details["measured_S"] = self.skin.read(raw)[1].tolist()
+        self.event(next_stage=action, **details)
+        print(f"Для перехода введите {action} и Enter. stop — блокировка.", flush=True)
+        while True:
+            if self.phase == "carry":
+                self.regulate()
+            elif self.active:
+                q, contact, signal, _ = self.sample()
+                if self.phase == "spread" and contact.any():
+                    raise Stop("unexpected_contact")
+                if self.phase == "close" and not contact.all():
+                    raise Stop("contact_lost")
+                self.api.send(self.goal, self.dyn.update(q))
+            if select.select([sys.stdin], [], [], 0 if self.active else .2)[0]:
+                line = sys.stdin.readline()
+                if not line or line.strip() == "stop":
+                    raise Stop("operator_stop")
+                if line.strip() == action:
+                    self.event(confirmed=action)
+                    return
+
+    def run(self):
+        """
+        Вход: self (Session) — единый сеанс от зрения до удержания.
+        Выход: None.
+        Описание функции: передаёт между стадиями геометрию, FK, фон и уставки без перезапуска.
+        """
+        if self.args.vision:
+            self.vision()
+            return
+        path = self.prepare()
+        if not self.api.execute:
+            return
+        self.confirm("spread", dict(span_mm=float(self.gaps.sum()), height_mm=self.args.height,
+                                    depth_mm=self.args.depth, width_mm=self.layout.width))
+        self.bridge.start()
+        self.spread(path)
+        self.confirm("close", dict(tau=self.args.tau, k=self.args.k, speed_mm_s=6,
+                                   noise=self.skin.noise.tolist()))
+        self.close()
+        self.confirm("lift", dict(S=self.target, step=self.args.increment, cap=self.args.cap,
+                                  probe_mm=self.args.probe, lift_mm=self.args.lift,
+                                  epsilon_mm=self.args.epsilon, attempts=self.args.attempts))
+        self.lift()
+        self.confirm("carry", dict(S=self.target, lift_mm=self.z))
+        print("Удержание S активно. Ходьбой управляет оператор. Ctrl+C блокирует цели.",
+              flush=True)
+        while True:
+            self.regulate()
