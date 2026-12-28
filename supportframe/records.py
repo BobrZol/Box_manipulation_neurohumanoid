@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
 
 import numpy as np
 
@@ -40,28 +39,6 @@ class Frame:
             raise ValueError("Некорректная матрица K для pinhole-камеры")
         if not np.isfinite(self.time_s):
             raise ValueError("Некорректное время кадра")
-
-
-def recordings(path: Path) -> Iterator[Frame]:
-    """
-    Вход: path (Path) — файл NPZ или каталог последовательности.
-    Выход: Iterator[Frame] — по одному кадру в порядке имён.
-    Описание функции: читает совмещённые кадры без загрузки всей записи в память.
-    """
-    files = sorted(path.glob("*.npz")) if path.is_dir() else [path]
-    if not files:
-        raise ValueError(f"Нет кадров NPZ в {path}")
-    for file in files:
-        with np.load(file, allow_pickle=False) as data:
-            frame = Frame(
-                bgr=data["bgr"],
-                depth_mm=data["depth_mm"],
-                k=data["K"].astype(float),
-                time_s=float(data["time_s"].item()),
-                mask=data["mask"].astype(bool) if "mask" in data else None,
-            )
-            frame.validate()
-            yield frame
 
 
 G1_RED_GAIN = 1.27
