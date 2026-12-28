@@ -1,2 +1,0 @@
--r requirements-supportframe.txt
-ultralytics==8.4.251
