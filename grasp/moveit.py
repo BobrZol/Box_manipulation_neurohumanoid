@@ -66,11 +66,11 @@ class MoveIt:
         self.plan = node.create_client(GetMotionPlan, "/plan_kinematic_path")
         self.scene = node.create_client(ApplyPlanningScene, "/apply_planning_scene")
 
-    def obstacles(self, layout: Layout, cfg: dict, contact: bool) -> None:
+    def obstacles(self, layout: Layout, contact: bool) -> None:
         """
-        Вход: layout (Layout) — поза, cfg (dict) — габариты, contact (bool) — этап прижима.
+        Вход: layout (Layout) — поза и габариты, contact (bool) — этап прижима.
         Выход: None.
-        Описание функции: учитывает стол, корпус и зону клапанов в выделенной сцене MoveIt.
+        Описание функции: учитывает стол и корпус в выделенной сцене MoveIt.
         """
         request = ApplyPlanningScene.Request()
         request.scene.is_diff = True
@@ -82,13 +82,11 @@ class MoveIt:
         obj.pose.orientation.w = 1.
         dims = layout.size.copy()
         if contact:
-            dims[layout.clamp_axis] -= 2 * cfg["contact_allowance_mm"]
-        parts = [(cfg["table_center_mm"], cfg["table_size_mm"], np.eye(3)),
+            dims[1] -= 24.  # Зона контакта по 12 мм с каждой стороны.
+        parts = [(layout.table_center, layout.table_size, layout.axes),
                  (layout.center, dims, layout.axes)]
-        if layout.opened:
-            keepout = np.asarray(cfg["flap_keepout_mm"])
-            parts.append((layout.center + layout.up * (layout.height + keepout[2]) / 2,
-                          keepout, layout.axes))
+        if layout.flaps is not None:
+            parts.append((*layout.flaps, layout.axes))
         for center, size, axes in parts:
             if np.min(size) <= 0:
                 raise Stop("obstacle_dimensions")
