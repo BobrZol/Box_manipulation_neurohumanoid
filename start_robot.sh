@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# По умолчанию запускаются только камера и кисти. Для моста нужен отдельный допуск.
+# Только сенсоры и драйвер кистей. Управляющий мост запускает Session.
 set -eo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 if [[ -z ${ROS_DISTRO:-} ]]; then
@@ -15,11 +15,10 @@ if [[ -f .env.robot ]]; then source .env.robot; fi
 : "${DOWN_SERIAL:?Укажите DOWN_SERIAL нижней RealSense}"
 : "${LEFT_IP:?Укажите LEFT_IP левой кисти}"
 : "${RIGHT_IP:?Укажите RIGHT_IP правой кисти}"
-[[ $# == 0 || ( $# == 1 && ( $1 == --log || ( $1 == --arms && -s limits.local.yaml ) ) ) ]] || {
-    echo 'Для --arms требуется limits.local.yaml' >&2
-    exit 2
-}
-dir="$PWD/logs/robot-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+[[ $# == 0 || ( $# == 1 && $1 == --log ) ]] || exit 2
+exec 9>build/box-sensors.lock
+flock -n 9 || { echo "Сенсоры уже запущены" >&2; exit 1; }
+dir="${BOX_LOG_DIR:-$PWD/logs/robot-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 mkdir -p "$dir"
 export ROS_LOG_DIR="$dir/ros"
 echo "Логи робота $dir"
@@ -49,20 +48,12 @@ pids+=("$!")
 pids+=("$!")
 if [[ ${1:-} == --log ]]; then
     topics=(/camera/down/image_raw /camera/down/camera_info /camera/down/depth/image_raw
-            /lowstate /box/palms /box/mask /box/targets /arm_sdk /box/arm_status
-            /box/deadman /box/stop /box/handover /camera/error /rosout /tf /tf_static)
+            /lowstate /box/touch /box/palms /box/mask /box/targets /arm_sdk /box/arm_status
+            /joy /box/deadman /box/stop /box/handover /camera/error /rosout /tf /tf_static)
     if [[ $ROS_DISTRO != humble ]]; then topics=(--topics "${topics[@]}"); fi
     env --default-signal=INT ros2 bag record -s sqlite3 -o "$dir/bag" \
         "${topics[@]}" < /dev/null >"$dir/recorder.log" 2>&1 &
     recorder=$!
-fi
-if [[ ${1:-} == --arms ]]; then
-    "$bridge/box_arms" --ros-args --params-file "$PWD/limits.local.yaml" \
-        >"$dir/arms.log" 2>&1 &
-    pids+=("$!")
-    # Сбой камеры не должен автоматически завершать удерживающий руки мост.
-    wait "$!"
-    exit $?
 fi
 wait -n
 echo "Узел завершился. Проверьте $dir" >&2
