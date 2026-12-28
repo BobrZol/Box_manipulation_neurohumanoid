@@ -33,7 +33,7 @@ ssh -L 8765:127.0.0.1:8765 unitree@192.168.1.122
 cd ~/Box_manipulation_neurohumanoid && bash launch.sh
 ```
 
-Откройте [панель](http://127.0.0.1:8765/) на ноутбуке. Вычисления и хранение записей выполняются на G1. Не дублируйте запуск через watch_robot.sh, start_robot.sh или второй драйвер Modbus.
+Откройте [панель](http://127.0.0.1:8765/) на ноутбуке. Вычисления и хранение записей выполняются на G1. Не дублируйте запуск через scripts/start_robot.sh или второй драйвер Modbus.
 
 - Enter запускает обзор. В режиме обзора обновление зависит от скорости YOLO на CPU.
 - `plan` рассчитывает подвод по наблюдаемой коробке без команд. После расчёта откройте JPG и журнал в каталоге сеанса.
@@ -65,8 +65,8 @@ bash launch.sh --help
 
 ```bash
 folder=$(ls -td logs/robot-* | head -1)
-bash check_robot.sh "$folder"
-source robot_env.sh
+bash scripts/check_robot.sh "$folder"
+source scripts/robot_env.sh
 python3 -m grasp.review "$folder"
 ```
 
