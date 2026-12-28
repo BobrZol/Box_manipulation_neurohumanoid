@@ -1,54 +1,105 @@
-"""Локальная проверка и ROS 2 клиент для захвата коробки."""
+"""Управление одним сеансом на G1."""
 
 import argparse
 import json
+import sys
 from pathlib import Path
+from threading import Thread
+from time import sleep
 
-from .demo import demo
+import rclpy
+from rclpy.executors import SingleThreadedExecutor
+
+from .display import serve
+from .ros_io import ArmsAPI
+from .session import Session
 
 
-def main() -> None:
+def options():
     """
-    Вход: параметры CLI — режим, профиль, веса и устройство.
-    Выход: None. Печатает события или подробный журнал JSONL.
-    Описание функции: по умолчанию выполняет только числовую демонстрацию.
+    Вход: CLI — режим, механические размеры в мм и пороги датчиков.
+    Выход: Namespace — проверенные параметры.
+    Описание функции: разделяет просмотр, расчёт без приводов и управление.
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["demo", "record", "plan", "robot"], default="demo")
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--frames", type=int, default=100)
-    parser.add_argument("--config", type=Path)
-    parser.add_argument("--execute", action="store_true")
-    parser.add_argument("--required-n", type=float, default=6.5)
-    parser.add_argument("--trace", action="store_true")
-    parser.add_argument("--weights", type=Path)
-    parser.add_argument("--device")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--vision", action="store_true")
+    mode.add_argument("--execute", action="store_true")
+    mode.add_argument("--plan", action="store_true")
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--button", type=int, help="Индекс кнопки /joy вместо внешнего /box/deadman")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--width", type=float, help="Фактическая ширина при обрезанном крае, мм")
+    parser.add_argument("--depth", type=float, help="Глубина корпуса от передней стенки, мм")
+    bounds = {
+        "span": (650, 180, 1000), "height": (85, 65, 200),
+        "tau": (35, 1, 4094), "k": (4, 1, 112),
+        "signal": (1200, 1, 50000), "increment": (400, 1, 10000),
+        "cap": (3500, 2, 60000), "probe": (20, 10, 35),
+        "lift": (45, 10, 120), "epsilon": (5, 1, 10),
+        "attempts": (3, 1, 5),
+    }
+    for name, (default, _, _) in bounds.items():
+        parser.add_argument("--"+name, type=int, default=default)
+    parser.add_argument("--conf", type=float, default=.35)
     args = parser.parse_args()
-    if args.execute != (args.mode == "robot"):
-        parser.error("Флаги --execute и --mode robot применяются только вместе")
-    if args.mode == "demo":
-        previous = None
-        for event in demo(args.required_n):
-            phase = event["command"]["phase"]
-            if args.trace or phase != previous:
-                print(json.dumps(event, allow_nan=False))
-            previous = phase
-        return
+    args.vision = not (args.plan or args.execute)
+    for name, (_, low, high) in bounds.items():
+        if not low <= getattr(args, name) <= high:
+            parser.error(f"--{name} вне диапазона {low}…{high}")
+    if not args.vision and (args.depth is None or not 100 <= args.depth <= 650):
+        parser.error("Укажите --depth в мм (100…650)")
+    if args.width is not None and not 80 <= args.width < args.span:
+        parser.error("Проверьте --width и --span")
+    if not (0 < args.conf <= 1 and 2*args.epsilon < args.probe <= args.lift and
+            args.k*args.tau < args.signal < args.cap and 1024 <= args.port <= 65535):
+        parser.error("Несогласованные параметры")
+    if args.button is not None and (not args.execute or args.button < 0):
+        parser.error("--button разрешён только с --execute и должен быть неотрицательным")
+    if args.execute and (not sys.stdin.isatty() or args.once):
+        parser.error("Для движения нужен интерактивный терминал без --once")
+    return args
 
-    if args.mode == "record":
-        if args.out is None or args.frames <= 0:
-            parser.error("Нужны --out и положительное число кадров")
-        from .ros_io import record
 
-        record(args.out, args.frames)
-        return
-    if not args.config:
-        parser.error("Нужен калиброванный профиль --config")
-    from supportframe.records import DEFAULT_WEIGHTS, G1_RED_GAIN, Segmenter
-    from .session import run_ros
-
-    detector = Segmenter(args.weights or DEFAULT_WEIGHTS, 0.35, args.device, G1_RED_GAIN)
-    run_ros(args.config, args.execute, detector)
+def main():
+    """
+    Вход: аргументы CLI.
+    Выход: None.
+    Описание функции: запускает ROS и закрывает поток управления с блокировкой при ошибке.
+    """
+    args = options()
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "parameters.json").write_text(json.dumps(vars(args), default=str, indent=2))
+    server = serve(args.port)
+    print(f"Просмотр на G1 http://127.0.0.1:{args.port}", flush=True)
+    rclpy.init(args=[])
+    api = ArmsAPI(args.execute)
+    executor = SingleThreadedExecutor()
+    executor.add_node(api)
+    thread = Thread(target=executor.spin)
+    thread.start()
+    session = None
+    try:
+        session = Session(api, args)
+        session.run()
+    except BaseException as exc:
+        if session and session.active and rclpy.ok():
+            api.stop()
+            sleep(.08)
+        if session:
+            session.event(fault=str(exc) or type(exc).__name__)
+        raise
+    finally:
+        if session and session.bridge:
+            session.bridge.finish(session.active)
+        if session:
+            session.log.close()
+        executor.shutdown()
+        thread.join()
+        api.destroy_node()
+        rclpy.try_shutdown()
+        server.shutdown()
 
 
 if __name__ == "__main__":
