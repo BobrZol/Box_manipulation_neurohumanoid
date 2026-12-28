@@ -45,7 +45,7 @@ def telemetry(folder: Path) -> dict:
         table = csv.writer(file)
         table.writerow(["receive_s", "topic", "quantity", *JOINTS])
         topics = ["/lowstate", "/box/targets", "/arm_sdk", "/box/mask", "/rosout",
-                  "/box/arm_status", "/camera/error", "/box/palms"]
+                  "/box/arm_status", "/camera/error", "/box/palms", "/box/touch"]
         for name, msg, t in messages(folder, topics):
             if name == "/box/mask":
                 ok, png = cv2.imencode(".png", pixels(msg, "mono8"))
@@ -60,7 +60,7 @@ def telemetry(folder: Path) -> dict:
             elif name == "/box/targets":
                 target = dict(zip(msg.name, msg.position))
                 table.writerow([t, name, "q", *[target.get(j) for j in JOINTS]])
-            elif name == "/box/palms":
+            elif name in ("/box/palms", "/box/touch"):
                 pads = pixels(msg, "16UC1").reshape(2, -1)
                 log.write(json.dumps(dict(receive_s=t, topic=name, peak=pads.max(1).tolist())) + "\n")
             else:
@@ -78,15 +78,15 @@ def review(folder: Path) -> None:
     """
     offsets = telemetry(folder)
     events = {}
-    path = folder / "events.jsonl"
+    path = folder / "control.jsonl"
     if path.exists():
         for line in path.read_text().splitlines():
             try:
                 item = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if "sample" in item:
-                events[round(item["sample"]["time_s"] * 1e6)] = item
+            if "time_s" in item:
+                events[round(item["time_s"] * 1e6)] = item
     writer = None
     count = matches = 0
     try:
@@ -108,9 +108,9 @@ def review(folder: Path) -> None:
                     image[mask] = 0.6 * image[mask] + [0, 90, 50]
                     matches += 1
                 event = events.get(key, {})
-                phase = event.get("command", {}).get("phase", "")
-                height = event.get("sample", {}).get("box_mm")
-                slip = event.get("slip_mm")
+                phase = event.get("phase", "")
+                height = event.get("box_mm")
+                slip = event.get("error_mm")
                 frames.writerow([count, stamp(msg), int(key in offsets), phase, height, slip])
                 title = f"#{count}  {phase}"
                 if slip is not None:
