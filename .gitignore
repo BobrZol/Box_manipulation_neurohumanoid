@@ -1,4 +1,5 @@
 /artifacts/
+/training/outputs/
 .ipynb_checkpoints/
 .env
 kaggle.json

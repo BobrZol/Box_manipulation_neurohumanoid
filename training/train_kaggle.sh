@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Запуск из каталога проекта: bash train_kaggle.sh
-# Снова ждать версию 3 или забрать её файлы: bash train_kaggle.sh --collect 3
+# Запуск из каталога проекта: bash training/train_kaggle.sh
+# Снова ждать версию 3 или забрать её файлы: bash training/train_kaggle.sh --collect 3
 set -euo pipefail
 
 : "${KAGGLE_API_TOKEN:?Задайте KAGGLE_API_TOKEN в окружении терминала}"
@@ -24,7 +24,7 @@ required=(best_model.pt metrics.json results.csv)
 if (( $# == 2 )) && [[ $1 == --collect && $2 =~ ^[1-9][0-9]*$ ]]; then
     version=$2
 elif (( $# != 0 )); then
-    echo "Использование: bash train_kaggle.sh [--collect НОМЕР_ВЕРСИИ]" >&2
+    echo "Использование: bash training/train_kaggle.sh [--collect НОМЕР_ВЕРСИИ]" >&2
     exit 2
 fi
 
@@ -79,9 +79,9 @@ fi
 
 # Все запросы привязаны к одной версии, даже если параллельно стартует другая.
 ref="$kernel/$version"
-dest="$root/artifacts/$ref"
+dest="$root/outputs/$ref"
 mkdir -p -- "$dest"
-echo "Вернуться к этому запуску можно командой bash train_kaggle.sh --collect $version"
+echo "Вернуться к этому запуску можно командой bash training/train_kaggle.sh --collect $version"
 
 failures=0
 while true; do
@@ -151,5 +151,5 @@ for delay in 0 15 30 60 120; do
     exit 0
 done
 
-echo "Получены не все файлы. Повторите bash train_kaggle.sh --collect $version" >&2
+echo "Получены не все файлы. Повторите bash training/train_kaggle.sh --collect $version" >&2
 exit 1
