@@ -226,6 +226,8 @@ private:
         msg.data = fault ? "fault" : releasing ? (active ? "handover" : "released") : !active ? "idle" :
                    weight < 1 ? "arming" : "active";
         status->publish(msg);
+        // После передачи больше не занимаем /arm_sdk в следующих сеансах.
+        if (releasing && !active) rclcpp::shutdown();
     }
 
     /**
