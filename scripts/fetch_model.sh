@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 ref=jrbrdh8383/yoloe26s-boxes-640/3
 dir="artifacts/$ref"
 name=best_single_model.pt

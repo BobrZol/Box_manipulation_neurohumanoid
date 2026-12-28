@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Сборка узлов робота. Не запускает оборудование.
 set -eo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 if [[ -z ${ROS_DISTRO:-} ]]; then
     for distro in humble jazzy; do
         if [[ -f /opt/ros/$distro/setup.bash ]]; then

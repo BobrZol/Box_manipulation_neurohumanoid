@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Только сенсоры и драйвер кистей. Управляющий мост запускает Session.
 set -eo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 if [[ -z ${ROS_DISTRO:-} ]]; then
     for distro in humble jazzy; do
         if [[ -f /opt/ros/$distro/setup.bash ]]; then

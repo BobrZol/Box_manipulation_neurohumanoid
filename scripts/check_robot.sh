@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Только расчёт в отдельном домене ROS. Без аппаратных узлов.
 set -eo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")"
-source robot_env.sh
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+source scripts/robot_env.sh
 export ROS_DOMAIN_ID=87 ROS_LOCALHOST_ONLY=1
 unset CYCLONEDDS_URI
 folder=${1:?Передайте путь к завершённому сеансу logs/robot-...}

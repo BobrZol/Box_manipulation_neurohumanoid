@@ -22,13 +22,13 @@ if [[ $# == 0 && -t 0 ]]; then
     esac
 fi
 case "${1:-}" in
-    --help|-h) source robot_env.sh; exec python3 -m grasp --help ;;
+    --help|-h) source scripts/robot_env.sh; exec python3 -m grasp --help ;;
     --execute|--plan|--vision) mode="$1"; shift ;;
     *) mode=--vision ;;
 esac
 [[ $(uname -m) == aarch64 ]] || { echo "Запустите на G1"; exit 1; }
 [[ -s .env.robot ]] || { echo "Выполните bash deploy.sh"; exit 1; }
-source robot_env.sh
+source scripts/robot_env.sh
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
 export BOX_LOG_DIR="$PWD/logs/robot-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 mkdir -p "$BOX_LOG_DIR"
@@ -46,7 +46,7 @@ finish_session() {
 }
 trap finish_session EXIT
 trap 'exit 130' INT TERM HUP
-bash start_robot.sh --log >"$dir/sensors.log" 2>&1 &
+bash scripts/start_robot.sh --log >"$dir/sensors.log" 2>&1 &
 sensors=$!
 BOX_SENSOR_PID=$sensors
 if [[ $mode != --vision ]]; then

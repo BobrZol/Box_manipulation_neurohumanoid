@@ -36,8 +36,8 @@ PY
         echo 'export PYTHONPATH="$PWD/build/rs256:${PYTHONPATH:-}"'
     } > .env.robot
 fi
-bash install_robot.sh "${@}"
-bash install_compute.sh
-source robot_env.sh
+bash scripts/install_robot.sh "${@}"
+bash scripts/install_compute.sh
+source scripts/robot_env.sh
 python3 -m unittest discover -s tests
 python3 -m grasp --help
