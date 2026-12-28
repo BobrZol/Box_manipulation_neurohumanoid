@@ -38,8 +38,17 @@ trap cleanup_nodes EXIT
 trap 'exit 130' INT TERM
 camera="$(ros2 pkg prefix g1_control)/lib/g1_control/camera_node"
 bridge="$(ros2 pkg prefix box_bridge)/lib/box_bridge"
+# После обновления сервиса углов пересобираем только драйвер кистей до старта датчиков.
+if [[ ros/box_bridge/src/palms.inc -nt "$bridge/box_hands" ]]; then
+    echo "Сборка драйвера кистей"
+    cmake --build build/box_bridge --target box_hands --parallel 2
+    install -m 755 build/box_bridge/box_hands "$bridge/box_hands.new"
+    mv "$bridge/box_hands.new" "$bridge/box_hands"
+fi
 # На Jetson поэлементные проверки массивов в Python ROS замедляют публикацию RGB-D.
-PYTHONOPTIMIZE=1 "$camera" --ros-args -p "fps:=${DOWN_FPS:-30}" \
+# Ограничиваем multicast камеры обнаружением узлов. RGB-D передаём адресно.
+camera_dds='<CycloneDDS><Domain><General><AllowMulticast>spdp</AllowMulticast></General></Domain></CycloneDDS>'
+CYCLONEDDS_URI="$camera_dds" PYTHONOPTIMIZE=1 "$camera" --ros-args -p "fps:=${DOWN_FPS:-30}" \
     -p front_enabled:=false -p "down_serial:='$DOWN_SERIAL'" \
     >"$dir/camera.log" 2>&1 &
 pids+=("$!")
@@ -48,8 +57,8 @@ pids+=("$!")
 pids+=("$!")
 if [[ ${1:-} == --log ]]; then
     topics=(/camera/down/image_raw /camera/down/camera_info /camera/down/depth/image_raw
-            /lowstate /box/touch /box/palms /box/mask /box/targets /arm_sdk /box/arm_status
-            /joy /box/deadman /box/stop /box/handover /camera/error /rosout /tf /tf_static)
+            /lowstate /lowcmd /box/touch /box/palms /box/mask /box/targets /arm_sdk /box/arm_status
+            /box/stop /box/handover /camera/error /rosout /tf /tf_static)
     if [[ $ROS_DISTRO != humble ]]; then topics=(--topics "${topics[@]}"); fi
     env --default-signal=INT ros2 bag record -s sqlite3 -o "$dir/bag" \
         "${topics[@]}" < /dev/null >"$dir/recorder.log" 2>&1 &
