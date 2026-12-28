@@ -68,7 +68,7 @@ public:
                                             std::bind(&ArmBridge::read, this, std::placeholders::_1));
         targets = create_subscription<Target>("/box/targets", 1,
                                               std::bind(&ArmBridge::accept, this, std::placeholders::_1));
-        palms = create_subscription<sensor_msgs::msg::Image>("/box/palms", 1,
+        palms = create_subscription<sensor_msgs::msg::Image>("/box/touch", 1,
                       std::bind(&ArmBridge::touch, this, std::placeholders::_1));
         permit = create_subscription<Flag>("/box/deadman", 1,
                                            std::bind(&ArmBridge::allow, this, std::placeholders::_1));
@@ -137,13 +137,13 @@ private:
     }
 
     /**
-     * Вход: msg (Image) — сырые отсчёты с двух ладоней.
+     * Вход: msg (Image) — сырые отсчёты с ладоней и пальцев.
      * Выход: void.
      * Описание функции: отслеживает абсолютный пик даже между кадрами камеры.
      */
     void touch(const sensor_msgs::msg::Image &msg) {
         const auto age = (now() - rclcpp::Time(msg.header.stamp)).seconds();
-        if (age < 0 || age > 0.08 || msg.data.size() != 448 ||
+        if (age < 0 || age > 0.12 || msg.data.size() != 4248 || msg.width != 1062 || msg.height != 2 ||
             msg.encoding != "16UC1" || msg.is_bigendian) {
             fault = true;
             return;
@@ -192,7 +192,7 @@ private:
         if (fault || releasing || !state) return;
         auto t = Clock::now();
         double age = (now() - rclcpp::Time(msg.header.stamp)).seconds();
-        if (t - received > 60ms || t - palms_time > 80ms || t - heartbeat > 200ms ||
+        if (t - received > 60ms || t - palms_time > 120ms || t - heartbeat > 200ms ||
             age < 0 || age > 0.12 ||
             msg.name != names || msg.position.size() != count || msg.effort.size() != count ||
             count_publishers("/arm_sdk") != 1 || count_publishers("/box/targets") != 1) {
@@ -238,7 +238,7 @@ private:
         auto t = Clock::now();
         double dt = std::min(0.002, std::chrono::duration<double>(t - last_tick).count());
         last_tick = t;
-        if (!releasing && (t - received > 60ms || t - palms_time > 80ms ||
+        if (!releasing && (t - received > 60ms || t - palms_time > 120ms ||
             t - heartbeat > 200ms || t - updated > 250ms))
             fault = true;
         if (releasing) weight = std::max(0., weight - dt);
