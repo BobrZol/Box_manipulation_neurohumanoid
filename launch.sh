@@ -56,6 +56,7 @@ BOX_SENSOR_PID=$sensors
 if [[ $mode != --vision ]]; then
     env --default-signal=INT python3 -m grasp.planner >"$dir/moveit.log" 2>&1 &
     planner=$!
+    export BOX_PLANNER_PID="$planner"
 fi
 # Первая сборка драйвера на G1 может занять больше 30 секунд.
 while [[ ! -d "$dir/bag" ]]; do

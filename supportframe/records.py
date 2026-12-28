@@ -44,34 +44,6 @@ class Frame:
 G1_RED_GAIN = 1.27
 
 
-def rear_strip(strip: np.ndarray, body: np.ndarray, depth: np.ndarray) -> bool:
-    """
-    Вход: strip, body (ndarray) — верхняя и основная маски, depth (ndarray) — мм.
-    Выход: bool — подтверждён ли дальний фрагмент у верхней границы.
-    Описание функции: сравнивает глубины внутри двух масок вдали от шумного шва.
-    """
-    height, width = strip.shape
-    rows, cols = np.nonzero(strip)
-    if (not strip[0].any() or rows.max() >= height * .08 or
-            np.ptp(cols) < 6 * (rows.max() + 1) or body.sum() < height * width * .2):
-        return False
-    x = np.flatnonzero(strip.any(axis=0) & body.any(axis=0))
-    if len(x) < max(48, .95 * strip.any(axis=0).sum()):
-        return False
-    edge = height - 1 - strip[::-1].argmax(axis=0)[x]
-    upper, lower = edge - 8, edge + 10
-    valid = (upper >= 0) & (lower < height)
-    x, upper, lower = x[valid], upper[valid], lower[valid]
-    back = depth[upper, x].astype(float)
-    front = depth[lower, x].astype(float)
-    good = (strip[upper, x] & body[lower, x] & (front > 120) & (front < 2000)
-            & (back > 120) & (back < 2000))
-    if good.sum() < max(48, .5 * strip.any(axis=0).sum()):
-        return False
-    delta = (back - front)[good]
-    return bool(np.mean(delta > 50) >= .8 and np.percentile(delta, 5) >= -20)
-
-
 def select_box(masks: np.ndarray, scores: np.ndarray,
                depth_mm: np.ndarray | None = None) -> tuple[np.ndarray, float]:
     """

@@ -1,6 +1,7 @@
 """Последовательная работа G1. Единицы расстояний — мм, времени — секунды."""
 
 import json
+from copy import copy
 import os
 import select
 import sys
@@ -12,13 +13,15 @@ import numpy as np
 from sensor_msgs.msg import Image
 
 from supportframe.geometry import Rejected
-from supportframe.records import Segmenter, DEFAULT_WEIGHTS, G1_RED_GAIN, rear_strip
+from supportframe.records import Segmenter, DEFAULT_WEIGHTS, G1_RED_GAIN
 from .controller import Skin, Stop, correction
 from .bridge import Bridge, arm_service
-from .clearance import Clearance, POSITION_MM, palm_trim
+from .clearance import POSITION_MM, palm_trim
 from .display import draw, Viewer, save_masks
 from .moveit import MoveIt, ServiceUnavailable
-from .robot import BODY, JOINTS, Dynamics, Layout, URDF
+from .paired import interpolate
+from .probing import Reading, ZONES, measure_depth, reading
+from .robot import TABLE_PAD_MM, BODY, JOINTS, Dynamics, Layout, URDF
 from .sensing import Tracker, observe
 from .ros_io import PAIR_SKEW_S, SAMPLE_AGE_S
 
@@ -66,6 +69,8 @@ class Session:
         self.images = args.out / "segmentation"
         print(f"Маски YOLO: {self.images.resolve()}", flush=True)
         self.active = False
+        self.contact_issue = None
+        self.above_table = False
         self.sensors = int(os.environ.get("BOX_SENSOR_PID", "0"))
         self.bridge = None
 
@@ -101,11 +106,6 @@ class Session:
             joints = self.api.joints(frame.time_s)
             mask, score = self.detector.predict(frame.bgr, frame.depth_mm)
             scene = self.measure(frame, joints, mask, score)
-            # Глубина дальней полосы влияет только на допуск к контакту.
-            for part in self.detector.masks:
-                if part.any() and rear_strip(part, mask & ~part, frame.depth_mm):
-                    scene.obstacle_mask = mask
-                    break
         except (Rejected, Stop) as exc:
             image = save_masks(self.images, frame, self.detector, str(exc))
             self.show(image, frame.time_s)
@@ -208,25 +208,35 @@ class Session:
         Описание функции: ищет наибольший доступный размах в заданном диапазоне.
         """
         for client in (self.move.valid, self.move.ik, self.move.scene):
-            if not client.wait_for_service():
-                raise Stop(client.srv_name)
+            while not client.wait_for_service(timeout_sec=.5):
+                planner = os.environ.get("BOX_PLANNER_PID")
+                if planner:
+                    try:
+                        os.kill(int(planner), 0)
+                    except ProcessLookupError:
+                        raise Stop(f"MoveIt завершился, см. {self.args.out}/moveit.log") from None
         self.scene = self.measure_scene()
         print("Оси G1. Стол, передняя грань, сведение рук:")
         for axis in (self.scene.up, self.scene.front, self.scene.side):
             print(np.round(axis, 4))
         self.planned_scene = self.scene
-        self.layout = Layout(self.scene, self.args)
-        self.contact_visible = (
-            self.layout.contact_issue is None and self.scene.obstacle_mask is None
+        self.move.configure_guard(self.dyn)
+        self.geometry_args = copy(self.args)
+        guard = self.move.guard
+        self.geometry_args.height = max(
+            self.args.height, int(np.ceil(TABLE_PAD_MM + guard.drop + guard.reserve))
         )
+        self.layout = Layout(self.scene, self.geometry_args)
+        self.contact_issue = self.layout.contact_issue
         # Этап 3 не должен ограничивать план разведения в профиле spread_only.
-        plan_contact = self.contact_visible and self.args.depth is not None
+        plan_contact = self.contact_issue is None
         if plan_contact and self.args.execute:
             try:
                 plan_contact = not Bridge.only_spread(Bridge.profile())
             except Stop:
                 # Без допуска режим просмотра и расчёт разведения остаются доступны.
                 plan_contact = False
+        self.scan_depth = plan_contact and self.args.depth is None
         self.start = self.api.joints(self.api.now_s())
         self.move.obstacles(self.layout, contact=False)
         self.move.check(self.start, timeout=None)
@@ -238,20 +248,13 @@ class Session:
         Выход: итератор кортежей (float, float, float) — размах, отступ, высота в мм.
         Описание функции: перебирает позы от широких к узким в пределах рабочего диапазона.
         """
-        minimum = self.layout.width + 60 if self.layout.width is not None else 180.
-        self.move.configure_guard(self.dyn)
         guard = self.move.guard
-        base = self.args.height
-        if isinstance(guard, Clearance):
-            top = self.layout.table_center @ self.layout.up + self.layout.table_size[2] / 2
-            base = max(base, int(np.ceil(top - self.scene.level + guard.drop + guard.reserve)))
-        heights = list(range(base, 201, 20))
-        if base < 200 and heights[-1] != 200:
-            heights.append(200)
+        minimum = self.layout.width + 60 if self.layout.width is not None else 180.
+        height = self.geometry_args.height
+        offset = float(np.ceil(guard.reach + POSITION_MM))
+        # Не перебираем комбинации высот и отступов для каждой сцены.
         for span in np.append(np.arange(self.args.span, minimum, -20.), minimum):
-            for height in heights:
-                for offset in (150., 110., 70., 190.):
-                    yield float(span), offset, height
+            yield float(span), offset, height
 
     def find_path(self, plan_contact: bool) -> list:
         """
@@ -262,7 +265,7 @@ class Session:
         spread_path = None
         for span, offset, height in self.candidates():
             self.layout.set_spread(offset, height)
-            variant = dict(span_mm=span, offset_mm=offset, height_mm=height, ik="optimized")
+            variant = dict(span_mm=span, offset_mm=offset, height_mm=height, ik="pinocchio_kdl_ompl")
             self.gaps = np.full(2, span/2)
             try:
                 goals = self.layout.spread_targets(self.gaps)
@@ -271,24 +274,23 @@ class Session:
                 split = len(path)
                 if spread_path is None:
                     spread_path = path.copy(), self.gaps.copy(), goals, variant
-                retreat = 0.
                 if plan_contact:
-                    retreat = self.args.depth / 2 + offset
-                # До подвода вернуть ладони на высоту хвата перед коробкой.
-                dz = height - self.args.height
-                points = [(v, retreat) for v in np.linspace(dz, 0, int(abs(dz)/4)+1)[1:]] if plan_contact else []
-                points.extend((0., r) for r in np.linspace(retreat, 0, int(np.ceil(retreat/4))+1)[1:])
-                for z, r in points:
-                    end = self.move.solve(path[-1], self.layout.targets(self.gaps, z, r), timeout=None)
-                    delta = np.max(abs(end - path[-1]))
-                    if delta > .12:
-                        raise Stop("discontinuous_approach")
-                    steps = max(1, int(np.ceil(delta/.012)))
-                    for q in np.linspace(path[-1], end, steps+1)[1:-1]:
-                        self.move.check(q, timeout=None)
-                        path.append(q)
-                    # Конечную точку уже проверил MoveIt.solve.
-                    path.append(end)
+                    if self.scan_depth:
+                        # В первой точке пальцы уже вдоль стенки, большой ещё перед ней.
+                        self.first_station = -(self.move.guard.thumb_reach + POSITION_MM)
+                    else:
+                        self.first_station = self.args.depth / 2
+                    travel = self.first_station + offset
+                    count = max(1, int(np.ceil(abs(travel) / 4)))
+                    for x in np.linspace(-offset, self.first_station, count + 1)[1:]:
+                        station = self.layout.stations(self.gaps, np.full(2, x))
+                        end = self.move.solve(path[-1], station, timeout=None)
+                        if np.max(abs(end - path[-1])) > .12:
+                            raise Stop("discontinuous_approach")
+                        for point in interpolate(path[-1], end):
+                            self.move.check(point, timeout=None)
+                            self.check_above(point)
+                            path.append(point)
             except ServiceUnavailable as exc:
                 self.event(**variant, service_error=str(exc))
                 raise
@@ -303,9 +305,10 @@ class Session:
             path, self.gaps, goals, variant = spread_path
             self.layout.set_spread(variant["offset_mm"], variant["height_mm"])
             split = len(path)
-            self.contact_visible = False
+            self.contact_issue = "не найден путь к первой точке подвода"
             print("До касания путь не найден. Сохранён проверенный путь разведения.")
         self.split = split
+        self.stages = variant["path_metrics"]["stages"]
         self.event(spread_points=split, **variant,
                    wrist_roll_rad=path[split-1][[19, 26]].tolist(),
                    spread_center_mm=self.layout.spread_center.tolist(), points=len(path),
@@ -330,7 +333,7 @@ class Session:
                     dt = 0.
                 return q, contact, signal, dt
 
-            if self.phase not in ("approach", "close"):
+            if self.phase not in ("approach", "scan", "close"):
                 raise Stop("sensor_skew")
             if self.phase == "approach" and contact.any():
                 raise Stop("early_contact")
@@ -363,6 +366,7 @@ class Session:
         )
         dt = min(t-self.last_scan, .06)
         self.last_scan = t
+        self.raw = raw
         contact, signal = self.skin.read(raw)
         if np.any(signal >= self.args.cap):
             self.event(overload=signal.tolist())
@@ -373,9 +377,10 @@ class Session:
             raise Stop(f"base_moved joint={BODY[index]} "
                        f"delta_rad={q[index]-self.start[index]:.5f} limit_rad=0.04")
         geometry = {}
-        if self.active and self.phase in ("spread", "approach", "close"):
+        if self.active and self.phase != "carry":
             self.dyn.update(q)
-            distances = self.move.guard.distances(self.dyn, self.move.layout)
+            front, top = self.move.guard.planes(self.dyn, self.move.layout)
+            distances = top if self.above_table else front
             nearest = int(distances.argmin())
             self.gap_mm = float(distances[nearest])
             geometry = dict(palms_mm=self.dyn.palms().tolist(), gap_mm=self.gap_mm,
@@ -395,7 +400,7 @@ class Session:
         Описание функции: сравнивает новый кадр с исходным планом после паузы.
         """
         current_scene = self.measure_scene()
-        current = Layout(current_scene, self.args)
+        current = Layout(current_scene, self.geometry_args)
         current.set_spread(self.layout.offset, self.layout.spread_height)
         if (self.planned_scene.up @ current_scene.up < .998 or
                 abs(self.planned_scene.level - current_scene.level) > 10 or
@@ -407,21 +412,42 @@ class Session:
             # с новой геометрией, не выдавая новую цель без подтверждения.
             if abs(shift @ current_scene.front) > 10:
                 raise Stop("scene_changed")
-            self.contact_visible = False
+            self.contact_issue = "при повторном измерении не видны боковые границы"
         elif np.linalg.norm(shift) > 10 or abs(current.width-self.layout.width) > 12:
             raise Stop("scene_changed")
         # Повторный снимок может изменить границу стола даже при известной ширине.
         self.move.obstacles(current, contact=False)
         minimum = float("inf")
-        for waypoint in path:
-            self.move.check(waypoint, timeout=None)
-            gap = self.move.guard.gap(self.dyn, current, waypoint)
-            minimum = min(minimum, gap)
+        if current.contact_issue:
+            self.contact_issue = current.contact_issue
+        checked = 0
+        for index, waypoint in enumerate(path):
+            if index >= self.split and self.contact_issue:
+                break
+            try:
+                self.move.check(waypoint, timeout=None)
+            except Stop as exc:
+                if index < self.split or str(exc) != "collision":
+                    raise
+                self.contact_issue = "коллизия на участке после разведения"
+                break
+            self.dyn.update(waypoint)
+            front, top = self.move.guard.planes(self.dyn, current)
+            if index == self.stages.get("raise"):
+                gap = float(min(front.min(), top.min()))
+            elif index >= self.stages.get("raise", 0):
+                gap = float(top.min())
+            else:
+                gap = float(front.min())
             if not gap >= POSITION_MM:
-                raise Stop("table_clearance")
-        self.event(rechecked_spread=len(path), min_gap_mm=minimum)
-        self.contact_visible = (self.contact_visible and current_scene.obstacle_mask is None
-                                and current.contact_issue is None)
+                if index < self.split:
+                    raise Stop("table_clearance")
+                self.contact_issue = "недостаточный зазор на участке после разведения"
+                break
+            checked += 1
+            minimum = min(minimum, gap)
+        self.event(rechecked_points=checked, min_gap_mm=minimum,
+                   contact_issue=self.contact_issue)
         self.scene = current_scene
 
     def check_start_pose(self, q: np.ndarray) -> None:
@@ -476,17 +502,22 @@ class Session:
         if self.api.status[0] != "idle":
             raise Stop("bridge_busy")
         # POS_SET=0 — раскрытие RH56DFTP.
-        self.api.open_hands(lambda: self.verify_scene(path))
+        planned_issue = self.contact_issue
+        self.api.open_hands(lambda: self.verify_scene(path[:self.split]))
+        # После раскрытия заново измеряем сцену для обеих фаз.
+        self.contact_issue = planned_issue
         raw = self.collect_baseline()
         self.skin = Skin(raw, self.args.tau, self.args.k)
         if np.any(self.skin.noise >= self.target * .6):
             # Сумма S применяется при сжатии. Контакт по ячейкам проверяет Skin.
-            self.contact_visible = False
+            self.contact_issue = "высокий фоновый отклик свободных кистей"
             self.event(contact_disabled="baseline_noise", noise=self.skin.noise.tolist())
         np.save(self.args.out / "baseline.npy", raw)
         self.verify_scene(path)
         self.gap_mm = POSITION_MM
         self.goal = self.start.copy()
+        boundary = self.stages.get("raise", 0)
+        self.above_table = boundary == 0
         deadline = monotonic()+4
         while self.api.status[0] != "active":
             q, touch, _, _ = self.sample()
@@ -498,8 +529,43 @@ class Session:
             self.api.send(self.goal, self.dyn.update(q))
             self.active = True
         self.check_start_pose(self.api.get_state()[0])
-        self.follow(path[1:])
+        self.event(waypoints=self.stages)
+        self.follow(path[1:boundary+1])
+        self.wait_above()
+        self.above_table = True
+        self.follow(path[boundary+1:self.split])
         self.wait_at_target(spread=True)
+
+    def check_above(self, q: np.ndarray, margin: float = POSITION_MM) -> None:
+        """
+        Вход: q (ndarray) — углы, margin (float) — запас над защитной зоной, мм.
+        Выход: None.
+        Описание функции: проверяет нижнюю точку каждого звена относительно столешницы.
+        """
+        self.dyn.update(q)
+        guard = self.move.guard
+        top = guard.planes(self.dyn, self.move.layout)[1]
+        if not top.min() >= margin:
+            raise Stop(f"below_table_margin {guard.names[top.argmin()]} {top.min():.1f} mm")
+
+    def wait_above(self) -> None:
+        """
+        Вход: self (Session) — конец подъёма перед кромкой.
+        Выход: None.
+        Описание функции: ждёт выхода обеих рук над столом по фактическим энкодерам.
+        """
+        deadline = monotonic() + 2.
+        while True:
+            q, touch, _, _ = self.sample()
+            if touch.any():
+                raise Stop("early_contact")
+            self.api.send(self.goal, self.dyn.update(q))
+            top = self.move.guard.planes(self.dyn, self.move.layout)[1]
+            if top.min() >= POSITION_MM:
+                self.event(above_table_mm=float(top.min()))
+                return
+            if monotonic() >= deadline:
+                self.check_above(q)
 
     def wait_at_target(self, spread: bool):
         """
@@ -508,7 +574,7 @@ class Session:
         Описание функции: проверяет по энкодерам, что обе ладони дошли до цели.
         """
         goals = (self.layout.spread_targets(self.gaps) if spread
-                 else self.layout.targets(self.gaps, 0.))
+                 else self.layout.stations(self.gaps, self.along))
         expected = 1000 * np.array([g[0] for g in goals])
         deadline = monotonic() + 2
         stable = 0
@@ -552,7 +618,8 @@ class Session:
                     or np.any(pose > self.dyn.model.upperPositionLimit[self.dyn.iq])):
                 return
             gap = self.move.guard.gap(self.dyn, self.move.layout, pose)
-            if not gap >= POSITION_MM:
+            top = self.move.guard.planes(self.dyn, self.move.layout)[1]
+            if not min(gap, top.min()) >= POSITION_MM:
                 return
             if np.any(abs(self.dyn.gravity) >= self.bridge.torque_limits):
                 return
@@ -583,55 +650,160 @@ class Session:
                 # Следующий шаг с текущим отклонением суставов от уставки.
                 predicted = q.copy()
                 predicted[15:] += command[15:] - self.goal[15:]
-                gap = self.move.guard.gap(self.dyn, self.move.layout, predicted)
+                self.dyn.update(predicted)
+                front, top = self.move.guard.planes(self.dyn, self.move.layout)
+                gap = float((top if self.above_table else front).min())
                 if not gap > 0:
                     self.event(predicted_gap_mm=gap, gap_mm=self.gap_mm)
                     raise Stop("table_clearance")
                 self.goal = command
                 self.api.send(command, self.dyn.update(q))
 
-    def step(self, q: np.ndarray, delta: np.ndarray, dz: float = 0.):
+    def step(self, q: np.ndarray, delta: np.ndarray, dz: float = 0.,
+             advance: np.ndarray | None = None):
         """
-        Вход: q (ndarray) — энкодеры, delta (ndarray) — сведение, dz (float) — подъём, мм.
+        Вход: q (ndarray) — энкодеры, delta (ndarray) — сведение, dz (float) — подъём,
+        advance (ndarray или None) — продвижение обеих ладоней в мм.
         Выход: None.
-        Описание функции: проверяет ход, IK и скачки до отправки пары целей.
+        Описание функции: проверяет обе руки и обновляет задание после успешного расчёта.
         """
-        self.gaps -= delta
-        self.z += dz
-        if np.any(self.gaps < self.layout.width/2 - 10) or np.any(self.gaps > self.args.span/2+1):
+        gaps = self.gaps - delta
+        along = self.along if advance is None else self.along + advance
+        if np.any(gaps < self.layout.width/2 - 10) or np.any(gaps > self.args.span/2+1):
             raise Stop("search_limit")
-        if hasattr(self, "at_contact") and np.any(abs(self.gaps-self.at_contact) > 6):
+        if hasattr(self, "at_contact") and np.any(abs(gaps-self.at_contact) > 6):
             raise Stop("compression_limit")
-        if delta.any() or dz:
+        if delta.any() or dz or (advance is not None and advance.any()):
             seed = self.goal.copy()
             seed[:15] = q[:15]
-            goal = self.move.solve(seed, self.layout.targets(self.gaps, self.z))
+            targets = self.layout.stations(gaps, along, self.z + dz)
+            goal = self.move.solve(seed, targets)
             if np.max(abs(goal[15:]-self.goal[15:])) > .025:
                 raise Stop("ik_jump")
+            self.check_above(goal)
+            predicted = q.copy()
+            predicted[15:] += goal[15:] - self.goal[15:]
+            self.check_above(predicted, 0.)
             self.goal = goal
+            self.gaps, self.along = gaps, along
+            self.z += dz
         self.api.send(self.goal, self.dyn.update(q))
+
+    def touch(self, measure: bool) -> Reading | None:
+        """
+        Вход: measure (bool) — снять распределение контакта в точке сканирования.
+        Выход: Reading или None — устойчивые активные площадки и координаты по FK.
+        Описание функции: останавливает каждую руку при первом касании, ждёт три скана.
+        """
+        samples = []
+        count = 0
+        deadline = monotonic() + self.args.span/10 + 5
+        while monotonic() < deadline:
+            q, contact, signal, dt = self.sample()
+            deadline += self.pause_s
+            if measure and np.any(signal >= self.target):
+                raise Stop("probe_pressure")
+            self.step(q, (~contact).astype(float)*6*dt)
+            if not contact.all():
+                count = 0
+                samples.clear()
+                continue
+            count += 1
+            if measure:
+                samples.append(reading(self.skin, self.raw, self.dyn,
+                                       self.layout, self.move.guard.patches))
+            if count == 3:
+                if not measure:
+                    return None
+                sample = samples[-1]
+                sample.active = np.sum([r.active for r in samples], axis=0) >= 2
+                sample.centers = np.median([r.centers for r in samples], axis=0)
+                sample.lateral = np.median([r.lateral for r in samples], axis=0)
+                return sample
+        raise Stop("contact_timeout")
+
+    def release_probe(self) -> None:
+        """
+        Вход: self (Session) — ладони в текущей точке сканирования.
+        Выход: None.
+        Описание функции: отводит ладони поперёк граней и подтверждает исчезновение контакта.
+        """
+        free = 0
+        while free < 3:
+            q, contact, _, dt = self.sample()
+            remaining = self.scan_gaps - self.gaps
+            if np.any(remaining < -.001):
+                raise Stop("probe_outside_corridor")
+            self.step(q, -np.clip(remaining, 0., 6*dt))
+            if remaining.max() <= .001:
+                if contact.any():
+                    raise Stop("probe_not_released")
+                free += 1
+        self.wait_at_target(spread=False)
+
+    def move_along(self, stations: np.ndarray) -> None:
+        """
+        Вход: stations (ndarray) — две координаты относительно передней стенки, мм.
+        Выход: None.
+        Описание функции: перемещает свободные кисти вдоль боков параллельно столу.
+        """
+        while np.max(abs(self.along-stations)) > .001:
+            q, contact, _, dt = self.sample()
+            if contact.any():
+                raise Stop("contact_during_scan_travel")
+            advance = np.clip(stations - self.along, -12*dt, 12*dt)
+            self.step(q, np.zeros(2), advance=advance)
+        self.wait_at_target(spread=False)
+
+    def probe_wall(self, stations: np.ndarray) -> Reading:
+        """
+        Вход: stations (ndarray) — запрошенные положения в мм.
+        Выход: Reading — подтверждённые зоны касания и их координаты.
+        Описание функции: выполняет один дискретный замер без скольжения по картону.
+        """
+        self.move_along(stations)
+        sample = self.touch(measure=True)
+        contact_gaps = self.gaps.copy()
+        self.release_probe()
+        self.event(probe_station_mm=stations.tolist(), palms_x_mm=sample.palms.tolist(),
+                   patches=[[name for name, yes in zip(ZONES, row) if yes]
+                            for row in sample.active], patch_x_mm=sample.centers.tolist(),
+                   contact_gaps_mm=contact_gaps.tolist(), walls_mm=sample.sides().tolist())
+        return sample
+
+    def scan(self) -> None:
+        """
+        Вход: self (Session) — подтверждён этап измерения глубины.
+        Выход: None.
+        Описание функции: находит два задних края и возвращает раскрытые ладони к середине.
+        """
+        self.phase = "scan"
+        # Отвод за пределы выступа большого пальца вместо полного разведения на каждом шаге.
+        free = self.layout.width / 2 + self.move.guard.inset + POSITION_MM
+        self.scan_gaps = np.minimum(self.gaps, free)
+        result = measure_depth(self.probe_wall, self.first_station, self.args.epsilon)
+        width = float(result.sides[0] - result.sides[1])
+        center = self.layout.front_center + self.layout.axes @ [result.mm / 2, result.sides.mean(), 0.]
+        self.event(depth_mm=result.mm, edges_mm=result.intervals.tolist(),
+                   patches=result.zones, center_depth_mm=result.mm / 2,
+                   vision_width_mm=self.layout.width, tactile_width_mm=width,
+                   grasp_center_mm=center.tolist())
+        print(f"По касаниям ширина {width:.0f} мм, глубина {result.mm:.0f} мм, "
+              f"середина на {result.mm / 2:.0f} мм от передней стенки.", flush=True)
+        self.move_along(np.full(2, result.mm / 2))
+        self.layout.depth = result.mm
+        self.layout.center = center
 
     def close(self):
         """
-        Вход: self (Session) — разведённые руки.
+        Вход: self (Session) — свободные ладони напротив центра корпуса.
         Выход: None.
-        Описание функции: останавливает каждую ладонь независимо, ждёт три парных скана.
+        Описание функции: завершает сведение только после нового парного контакта.
         """
-        self.wait_at_target(spread=False)
         self.phase = "close"
-        self.move.obstacles(self.layout, contact=True)
-        deadline = monotonic()+self.args.span/10+5
-        count = 0
-        while monotonic() < deadline:
-            q, contact, _, dt = self.sample()
-            deadline += self.pause_s
-            self.step(q, (~contact).astype(float)*6*dt)
-            count = count+1 if contact.all() else 0
-            if count >= 3:
-                self.at_contact = self.gaps.copy()
-                self.event(contact_mm=self.gaps.tolist())
-                return
-        raise Stop("contact_timeout")
+        self.touch(measure=False)
+        self.at_contact = self.gaps.copy()
+        self.event(contact_mm=self.gaps.tolist(), along_mm=self.along.tolist())
 
     def regulate(self, dz: float = 0.):
         """
@@ -731,6 +903,7 @@ class Session:
         questions = {
             "hold": "Удержание разведённых рук. Для блокировки новых целей введите stop.",
             "spread": "2/4. Раскрыть кисти и РАЗВЕСТИ руки перед коробкой?",
+            "scan": "3/4. Измерить глубину отдельными касаниями и свести руки в центре?",
             "close": "3/4. ПОДВЕСТИ руки вдоль стола и СВЕСТИ до касания?",
             "lift": "4/4. ПРИЖАТЬ, выполнить пробный подъём с повторами и ПОДНЯТЬ?",
         }
@@ -777,8 +950,8 @@ class Session:
                     return
                 continue
             width = f"{self.layout.width:.0f} мм" if self.layout.width is not None else "неизвестна"
-            if self.layout.contact_issue:
-                print(f"Только разведение — {self.layout.contact_issue}.")
+            if self.contact_issue:
+                print(f"Только разведение — {self.contact_issue}.")
             print(f"Разведение рассчитано. Размах {self.gaps.sum():.0f} мм, "
                   f"ширина коробки {width}, точек {self.split}.")
             print(f"Панель http://127.0.0.1:{self.args.port}/")
@@ -790,14 +963,14 @@ class Session:
                 print("Enter — повторить проверку без пересчёта пути, нет — выйти.")
                 if sys.stdin.readline() != "\n":
                     return
-            if self.split == len(path):
-                print("Доступно только разведение. Руки останутся в разведённой позе.")
+            if self.split == len(path) and not self.contact_issue:
+                print("Запланировано только разведение. Руки останутся в разведённой позе.")
             self.confirm("spread", dict(span_mm=float(self.gaps.sum()), height_mm=self.layout.spread_height,
                                        offset_mm=self.layout.offset, depth_mm=self.args.depth, width_mm=self.layout.width))
             self.bridge = Bridge(self.api, self.args)
             self.bridge.start()
             try:
-                self.spread(path[:self.split])
+                self.spread(path)
                 break
             except (Stop, Rejected) as exc:
                 if self.active or self.api.status[0] != "idle":
@@ -813,16 +986,23 @@ class Session:
             print("Разведение завершено. Профиль разрешает только этап 2.")
             self.confirm("hold", dict(span_mm=float(self.gaps.sum())))
             return
-        if self.split == len(path) or not self.contact_visible:
-            reason = "нет глубины корпуса" if self.args.depth is None else "неоднозначная зона контакта"
+        if self.split == len(path) or self.contact_issue:
+            reason = self.contact_issue or "нет проверенного пути подвода"
             print(f"Разведение завершено. Подвод и сжатие заблокированы — {reason}.")
             self.confirm("hold", dict(span_mm=float(self.gaps.sum())))
             return
-        self.confirm("close", dict(tau=self.args.tau, k=self.args.k, speed_mm_s=6,
-                                   noise=self.skin.noise.tolist()))
+        self.confirm(
+            "scan" if self.scan_depth else "close",
+            dict(tau=self.args.tau, k=self.args.k, speed_mm_s=6, noise=self.skin.noise.tolist()),
+        )
         self.wait_at_target(spread=True)
         self.phase = "approach"
         self.follow(path[self.split:])
+        self.along = np.full(2, self.first_station, dtype=float)
+        self.wait_at_target(spread=False)
+        self.move.obstacles(self.move.layout, contact=True)
+        if self.scan_depth:
+            self.scan()
         self.close()
         self.confirm("lift", dict(S=self.target, step=self.args.increment, cap=self.args.cap,
                                   probe_mm=self.args.probe, lift_mm=self.args.lift,

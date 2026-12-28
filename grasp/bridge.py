@@ -125,7 +125,7 @@ class Bridge:
         if active:
             print(f"Мост PID {self.process.pid} остаётся запущенным. "
                   "Проверьте статус перед передачей управления.", flush=True)
-            if phase in {"probe", "carry", "return"}:
+            if phase in {"probe", "lift", "carry", "return"}:
                 print("Если коробка поднята, обеспечьте ей опору.", flush=True)
             return
         self.process.terminate()

@@ -98,7 +98,6 @@ class Scene:
     side: np.ndarray
     wall: np.ndarray
     score: float
-    obstacle_mask: np.ndarray | None = None
 
     @property
     def wall_low_mm(self) -> float:
