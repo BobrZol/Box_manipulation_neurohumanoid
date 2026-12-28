@@ -14,7 +14,11 @@ from supportframe.geometry import Rejected
 from supportframe.records import DEFAULT_WEIGHTS, G1_RED_GAIN, Segmenter
 from .controller import Stop
 from .ros_io import aligned_frame, stamp
-from .sensing import LiftTracker
+from unitree_hg.msg import LowState
+
+from .display import draw
+from .robot import Dynamics, URDF
+from .sensing import observe
 
 
 def main() -> None:
@@ -50,6 +54,7 @@ def main() -> None:
     print(json.dumps(settings), flush=True)
     if not pairs or args.samples < 1:
         raise SystemExit("Нет кадров для анализа")
+    dyn = Dynamics(URDF)
     detector = Segmenter(DEFAULT_WEIGHTS, args.conf, "cpu", args.red_gain)
     for i in np.linspace(0, len(pairs)-1, min(args.samples, len(pairs)), dtype=int):
         messages = []
@@ -66,9 +71,19 @@ def main() -> None:
             mask, confidence = detector.predict(frame.bgr, frame.depth_mm)
             result.update(confidence=confidence, merged=len(detector.scores) == 2)
             cv2.imwrite(str(out / f"{i}.png"), mask.astype(np.uint8) * 255)
-            frame.mask = mask
-            box = LiftTracker(None).acquire(frame)
-            result.update(center_mm=box.center.tolist(), size_mm=box.size.tolist())
+            with sqlite3.connect(db.resolve().as_uri() + "?mode=ro") as conn:
+                state = conn.execute("""SELECT data FROM messages JOIN topics ON topics.id=topic_id
+                    WHERE name='/lowstate' AND timestamp BETWEEN ? AND ?
+                    ORDER BY abs(timestamp-?) LIMIT 1""",
+                    (int((stamp(color)-.035)*1e9), int((stamp(color)+.035)*1e9),
+                     int(stamp(color)*1e9))).fetchone()
+            if not state:
+                raise Stop("no_synchronized_joints")
+            motors = deserialize_message(state[0], LowState).motor_state
+            dyn.update(np.array([motor.q for motor in motors[:29]]))
+            scene = observe(frame, dyn.camera(), mask, score=confidence)
+            result.update(scene.report())
+            cv2.imwrite(str(out / f"{i}.jpg"), draw(scene))
         except (Rejected, Stop) as error:
             result["rejected"] = str(error)
         result["scores"] = detector.scores
