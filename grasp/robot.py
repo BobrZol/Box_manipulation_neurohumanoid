@@ -8,6 +8,7 @@ from scipy.spatial.transform import Rotation
 from .controller import Stop
 from .sensing import Scene
 
+TABLE_PAD_MM = 25.
 SIDES = ("left", "right")
 LEGS = ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll")
 ARMS = ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow",
@@ -154,8 +155,7 @@ class Layout:
         lower[:2] = np.minimum(lower[:2], base[:2]-self.size[:2]/2) - 30
         upper[:2] = np.maximum(upper[:2], base[:2]+self.size[:2]/2) + 30
         # Наблюдаемая верхняя часть, включая выступающие клапаны.
-        visible = scene.mask if scene.obstacle_mask is None else scene.obstacle_mask
-        upper_mask = visible & (h > args.height + 45)
+        upper_mask = scene.mask & (h > args.height + 45)
         self.flaps = None
         if upper_mask.sum() > 100:
             top = scene.xyz[upper_mask] @ self.axes
@@ -165,7 +165,7 @@ class Layout:
         # Боковые края могут быть вне кадра. Закрываем всю ширину досягаемости
         # и полосу 55 мм под столешницей. Верхний запас 25 мм, передний — 30 мм.
         self.table_center = self.axes @ np.array([
-            (lower[0] + upper[0]) / 2, 0., scene.level - 15.,
+            (lower[0] + upper[0]) / 2, 0., scene.level + TABLE_PAD_MM - 40.,
         ])
         self.table_size = np.array([upper[0] - lower[0], 3000., 80.])
         # +X palm_ee вдоль пальцев, +Y у левой и -Y у правой направлены наружу.
@@ -191,13 +191,12 @@ class Layout:
         return [((self.spread_center - n*gap)/1000, self.quat)
                 for n, gap in zip(self.inward, gaps)]
 
-    def targets(self, gaps: np.ndarray, lift: float, retreat: float = 0.) -> list:
+    def stations(self, gaps: np.ndarray, along: np.ndarray, lift: float = 0.) -> list:
         """
-        Вход: gaps (ndarray) — расстояния ладоней от оси, lift, retreat (float) — мм.
-        Выход: list — позиции в метрах и кватернионы XYZW.
-        Описание функции: формирует симметричные цели вдоль стола с независимым ходом.
+        Вход: gaps, along (ndarray) — боковые и продольные смещения в мм,
+        lift (float) — подъём над высотой захвата в мм.
+        Выход: list — две цели palm_ee в метрах с ориентацией XYZW.
+        Описание функции: строит позы от передней грани ещё до измерения глубины.
         """
-        if self.center is None:
-            raise Stop("unknown_contact_depth")
-        center = self.center + lift*self.up - retreat*self.axes[:, 0]
-        return [((center-n*gap)/1000, self.quat) for n, gap in zip(self.inward, gaps)]
+        return [((self.front_center + self.axes[:, 0]*x + self.up*lift - n*gap)/1000,
+                 self.quat) for n, gap, x in zip(self.inward, gaps, along)]
