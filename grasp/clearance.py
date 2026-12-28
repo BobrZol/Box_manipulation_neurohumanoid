@@ -16,6 +16,8 @@ class Clearance:
             dyn.model, str(URDF), dyn.pin.GeometryType.COLLISION,
             package_dirs=[str(URDF.parents[2])],
         )
+        self.geom = geom
+        self.collision_data = None
         frames = []
         centers = []
         radii = []
@@ -25,7 +27,7 @@ class Clearance:
             if not frame.name.startswith(("left_", "right_")):
                 continue
             if frame.name.split("_")[1] not in {
-                "elbow", "wrist", "base", "palm", "thumb", "index", "middle", "ring", "little"
+                "shoulder", "elbow", "wrist", "base", "palm", "thumb", "index", "middle", "ring", "little"
             }:
                 continue
             obj.geometry.computeLocalAABB()
@@ -43,15 +45,27 @@ class Clearance:
         dyn.update(np.zeros(29))
         self.reserve = POSITION_MM
         self.drop = 0.
+        self.reach = 0.
+        self.inset = 0.
+        self.thumb_reach = 0.
+        self.patches = {}
         for i, name in enumerate(self.names):
             side, part = name.split("_")[:2]
-            if part in ("elbow", "wrist"):
+            if part in ("shoulder", "elbow", "wrist"):
                 continue
             point = dyn.data.oMf[frames[i]].act(self.centers[i])
             tip = dyn.data.oMf[dyn.model.getFrameId(side + "_palm_ee")]
             frame = dyn.data.oMf[frames[i]]
-            low = tip.actInv(point)[2] - abs(tip.rotation.T @ frame.rotation)[2] @ self.radii[i]
-            self.drop = max(self.drop, -1000 * low)
+            center = 1000 * tip.actInv(point)
+            radius = 1000 * abs(tip.rotation.T @ frame.rotation) @ self.radii[i]
+            self.drop = max(self.drop, radius[2] - center[2])
+            self.reach = max(self.reach, center[0] + radius[0])
+            if part == "thumb":
+                self.thumb_reach = max(self.thumb_reach, center[0] + radius[0])
+            inward = -1 if side == "left" else 1
+            self.inset = max(self.inset, inward * center[1] + radius[1])
+            if "force_sensor" in name:
+                self.patches[name] = (center, radius)
             lengths = []
             for axis in ("roll", "pitch", "yaw"):
                 joint = dyn.model.getJointId(f"{side}_wrist_{axis}_joint")
@@ -60,34 +74,56 @@ class Clearance:
             self.reserve = max(self.reserve, POSITION_MM +
                                2000 * np.sin(tracking / 2) * max(lengths))
 
-    def margins(self, count: int) -> np.ndarray:
+    def self_clear(self, dyn: Dynamics, q: np.ndarray) -> bool:
         """
-        Вход: count (int) — длина пути.
-        Выход: ndarray — требуемый запас в мм.
-        Описание функции: плавно наращивает запас при выходе из тесной начальной позы.
+        Вход: dyn (Dynamics), q (ndarray) — модель и углы SDK.
+        Выход: bool — отсутствие самоколлизий.
+        Описание функции: применяет к геометрии Pinocchio пары исключений MoveIt из SRDF.
         """
-        phase = np.sin(np.minimum(np.linspace(0., np.pi, count), np.pi / 2))**2
-        return POSITION_MM + (self.reserve - POSITION_MM) * phase
+        pin = dyn.pin
+        if self.collision_data is None:
+            srdf = URDF.parents[2] / "g1_moveit_desc_ftp/config" / URDF.with_suffix(".srdf").name
+            self.geom.addAllCollisionPairs()
+            pin.removeCollisionPairs(dyn.model, self.geom, str(srdf))
+            self.collision_data = pin.GeometryData(self.geom)
+        full = dyn.neutral.copy()
+        full[dyn.iq] = q
+        return not pin.computeCollisions(
+            dyn.model, dyn.data, self.geom, self.collision_data, full, True
+        )
 
-    def distances(self, dyn: Dynamics, layout: Layout,
-                  blend: float | None = None) -> np.ndarray:
+    def bounds(self, dyn: Dynamics, axes: np.ndarray) -> tuple:
         """
-        Вход: dyn (Dynamics) — FK текущих углов, layout (Layout) — стол, blend (float | None) — фаза обхода.
-        Выход: ndarray — нижняя оценка зазора в мм до расширенной модели стола.
-        Описание функции: проецирует границы каждого звена на оси столешницы.
+        Вход: dyn (Dynamics) — обновлённая FK, axes (ndarray) — оси сцены.
+        Выход: tuple — центры и полуширины звеньев в мм.
+        Описание функции: проецирует охватывающие объёмы на оси стола.
         """
         poses = [dyn.data.oMf[i] for i in self.frames]
         rotation = np.array([p.rotation for p in poses])
         center = np.array([p.translation for p in poses])
         center += np.einsum("nij,nj->ni", rotation, self.centers)
-        radius = np.einsum("nij,nj->ni", abs(layout.axes.T @ rotation), self.radii)
-        delta = (center * 1000 - layout.table_center) @ layout.axes
-        if blend is not None:
-            # Положительная выпуклая комбинация означает разделение хотя бы по одной оси.
-            front = -delta[:, 0] - radius[:, 0] * 1000 - layout.table_size[0] / 2
-            top = delta[:, 2] - radius[:, 2] * 1000 - layout.table_size[2] / 2
-            return (1 - blend) * front + blend * top
-        return (abs(delta) - radius * 1000 - layout.table_size / 2).max(axis=1)
+        radius = np.einsum("nij,nj->ni", abs(axes.T @ rotation), self.radii)
+        return center @ axes * 1000, radius * 1000
+
+    def planes(self, dyn: Dynamics, layout: Layout) -> tuple:
+        """
+        Вход: dyn (Dynamics) — FK, layout (Layout) — модель стола.
+        Выход: tuple — зазоры по передней кромке и сверху для каждого звена, мм.
+        Описание функции: исключает проход под столешницей и сквозь её опоры.
+        """
+        centers, radii = self.bounds(dyn, layout.axes)
+        table = layout.table_center @ layout.axes
+        front = table[0] - layout.table_size[0] / 2
+        top = table[2] + layout.table_size[2] / 2
+        return front - centers[:, 0] - radii[:, 0], centers[:, 2] - radii[:, 2] - top
+
+    def distances(self, dyn: Dynamics, layout: Layout) -> np.ndarray:
+        """
+        Вход: dyn (Dynamics) — FK, layout (Layout) — стол.
+        Выход: ndarray — расстояния до защитной зоны, мм.
+        Описание функции: каждое звено должно находиться перед кромкой или выше стола.
+        """
+        return np.maximum(*self.planes(dyn, layout))
 
     def gap(self, dyn: Dynamics, layout: Layout, q: np.ndarray) -> float:
         """
@@ -101,80 +137,6 @@ class Clearance:
 
 # Бюджет ошибки слежения равен допуску достижения ладонями цели.
 POSITION_MM = 15.
-
-
-def route_around_edge(path: list, dyn: Dynamics, layout: Layout, guard: Clearance) -> list:
-    """
-    Вход: path (list) — парный путь, dyn (Dynamics), layout (Layout), guard (Clearance).
-    Выход: list — путь с запасом на ошибку слежения либо пустой список.
-    Описание функции: ищет парные поправки плеч и локтей по расстоянию звеньев до стола.
-    """
-    from scipy.optimize import minimize
-    from scipy.interpolate import PchipInterpolator
-
-    points = np.array(path, copy=True)
-    margins = guard.margins(len(points))
-    if guard.gap(dyn, layout, points[-1]) < guard.reserve:
-        return []
-    # Одинаковый поворот обоих плеч и обоих локтей в каждом узле.
-    joints = np.array([[15, 18, 16, 17], [22, 25, 23, 24]])
-    signs = np.array([[1., 1., 1., 1.], [1., 1., -1., -1.]])
-    dyn.update(points[0])
-    initial = abs(dyn.palms()[:, 1])
-    dyn.update(points[-1])
-    lateral = np.minimum(initial, abs(dyn.palms()[:, 1]))
-    indices = np.array(dyn.iq)[joints]
-    low = dyn.model.lowerPositionLimit[indices]
-    high = dyn.model.upperPositionLimit[indices]
-    knots = np.unique(np.r_[0:len(points):16, len(points)-1])
-    shifts = np.zeros((len(knots), 4))
-    for k, i in enumerate(knots[1:-1], 1):
-        pose = points[i].copy()
-
-        def margin(delta: np.ndarray) -> np.ndarray:
-            """
-            Вход: delta (ndarray) — общие поправки плеча и локтя в рад.
-            Выход: ndarray — запас каждого звена в мм.
-            Описание функции: вычисляет ограничения по обеим рукам в одной точке.
-            """
-            pose[joints] = points[i, joints] + signs * delta
-            dyn.update(pose)
-            phase = i / (len(points) - 1)
-            blend = np.sin(np.pi / 2 * phase) ** 2
-            table = guard.distances(dyn, layout, blend) - margins[i] - POSITION_MM
-            sides = dyn.palms()[:, 1] * [1., -1.] - lateral
-            return np.r_[table, sides]
-
-        def cost(delta: np.ndarray) -> float:
-            """
-            Вход: delta (ndarray) — поправка четырёх суставов.
-            Выход: float — стоимость изменения позы.
-            Описание функции: штрафует отклонение от пути и скачки между узлами.
-            """
-            return float(delta @ delta + np.sum((delta - shifts[k-1])**2))
-
-        if margin(np.zeros(4)).min() >= 0 and abs(shifts[k-1]).max() < .001:
-            continue
-        a = signs * (low - points[i, joints])
-        b = signs * (high - points[i, joints])
-        bounds = list(zip(np.minimum(a, b).max(0), np.maximum(a, b).min(0)))
-        solution = minimize(cost, shifts[k-1], method="SLSQP", bounds=bounds,
-                            constraints={"type": "ineq", "fun": margin})
-        if not solution.success:
-            return []
-        shifts[k] = solution.x
-    shift = PchipInterpolator(knots, shifts)(np.arange(len(points)))
-    points[:, joints] += signs * shift[:, None, :]
-    if np.any(points[:, joints] < low) or np.any(points[:, joints] > high):
-        return []
-    result = [points[0]]
-    for end in points[1:]:
-        begin = result[-1]
-        steps = int(np.ceil(abs(end - begin).max() / .007))
-        if steps > 1:
-            result.extend(np.linspace(begin, end, steps + 1)[1:-1])
-        result.append(end)
-    return result
 
 
 def palm_trim(dyn: Dynamics, measured: np.ndarray, expected: np.ndarray,
@@ -193,7 +155,7 @@ def palm_trim(dyn: Dynamics, measured: np.ndarray, expected: np.ndarray,
         distance = np.linalg.norm(error)
         if distance <= POSITION_MM:
             continue
-        task = np.r_[error * ((distance - POSITION_MM / 2) / distance / 1000), np.zeros(4)]
+        task = np.r_[error * ((distance - POSITION_MM / 2) / distance / 1000), np.zeros(3)]
         arm = slice(side * 7, side * 7 + 7)
         jac = dyn.pin.getFrameJacobian(
             dyn.model, dyn.data, dyn.model.getFrameId(TIPS[side]),

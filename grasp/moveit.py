@@ -15,8 +15,9 @@ from scipy.spatial.transform import Rotation
 from rclpy.node import Node
 
 from .controller import Stop
-from .paired import ranked_paths, path_cost
-from .clearance import Clearance, POSITION_MM, route_around_edge
+from .paired import StagedPlanner, interpolate, path_cost
+from .optimization import ranked_poses
+from .clearance import Clearance
 from .robot import URDF, BODY, JOINTS, TIPS, Layout, Dynamics
 
 GROUPS = ("arm_l", "arm_r")
@@ -91,11 +92,12 @@ class MoveIt:
         """
         if self.guard is None:
             profile = Path("limits.local.yaml")
-            tracking = 0.
-            if profile.is_file():
-                params = yaml.safe_load(profile.read_text())["box_arms"]["ros__parameters"]
-                tracking = float(params["tracking_rad"])
-            self.guard = Clearance(model, tracking)
+            if not profile.is_file():
+                profile = Path(__file__).resolve().parents[1] / "ros/box_bridge/limits.example.yaml"
+            params = yaml.safe_load(profile.read_text())["box_arms"]["ros__parameters"]
+            self.guard = Clearance(model, float(params["tracking_rad"]))
+            self.limits = np.minimum(model.model.effortLimit[model.iv[15:]],
+                                     np.tile(params["torque_limit_nm"], 2))
 
     def obstacles(self, layout: Layout, contact: bool) -> None:
         """
@@ -185,47 +187,53 @@ class MoveIt:
         Выход: list[ndarray] — проверенная траектория обоих плеч и кистей.
         Описание функции: перебирает пары решений по стоимости до первого свободного пути.
         """
-        if model is None:
-            model = Dynamics(URDF)
-        profile = Path("limits.local.yaml")
-        limits = model.model.effortLimit[model.iv[15:]]
-        if profile.is_file():
-            params = yaml.safe_load(profile.read_text())["box_arms"]["ros__parameters"]
-            limits = np.minimum(limits, np.tile(params["torque_limit_nm"], 2))
-        if self.layout is not None and self.guard is None:
-            self.configure_guard(model)
-        candidates = ranked_paths(model, q, goals, limits)
-        for rank, (cost, peak, height, path) in enumerate(candidates, 1):
+        model = model or Dynamics(URDF)
+        self.configure_guard(model)
+        if self.layout is None:
+            # Диагностика check_plan без реальной сцены и приводов.
+            end = self.solve(q, goals, timeout=None)
+            path = [q, *interpolate(q, end)]
+            for point in path:
+                self.check(point, timeout=None)
+            return path
+
+        candidates = ranked_poses(model, q, goals)
+        try:
+            kdl = self.solve(q, goals, timeout=None)
+            if not any(np.allclose(kdl, pose, atol=.001) for _, pose in candidates):
+                candidates.append((0., kdl))
+        except ServiceUnavailable:
+            raise
+        except Stop as exc:
+            print(f"KDL — {exc}", flush=True)
+
+        error = "no_pair_ik"
+        routes = []
+        for rank, (_, pose) in enumerate(candidates, 1):
             try:
-                # Сначала конечная поза и редкая сетка, затем все оставшиеся точки.
-                self.check(path[-1], timeout=None)
-                if self.layout is not None:
-                    path = route_around_edge(path, model, self.layout, self.guard)
-                    if not path:
-                        continue
-                    _, peak, height = path_cost(path, model, limits)
-                    if peak >= 1.:
-                        continue
-                    gaps = np.array([self.guard.gap(model, self.layout, x) for x in path])
-                    gap = float(gaps.min())
-                    if not np.all(gaps >= self.guard.margins(len(path))):
-                        continue
-                for waypoint in path[1:-1:16]:
-                    self.check(waypoint, timeout=None)
-                for i in range(2, len(path)-1):
-                    if (i-1) % 16:
-                        self.check(path[i], timeout=None)
+                self.check(pose, timeout=None)
+                planner = StagedPlanner(model, self.guard, self.layout, self.limits)
+                path = planner.plan(q, pose)
+                cost, _, _ = path_cost(path, model, self.limits)
+                routes.append((cost, rank, planner, path))
             except ServiceUnavailable:
                 raise
             except Stop as exc:
-                if str(exc) != "collision":
-                    raise
+                error = str(exc)
+        # Полная проверка мешей дороже, чем вычисление нагрузки для всех точек.
+        for _, rank, planner, path in sorted(routes, key=lambda item: item[0]):
+            try:
+                metrics = planner.evaluate(path)
+                metrics.update(rank=rank, variants=len(candidates))
+                for waypoint in path:
+                    self.check(waypoint, timeout=None)
+            except ServiceUnavailable:
+                raise
+            except Stop as exc:
+                error = str(exc)
                 continue
-            self.path_metrics = dict(rank=rank, variants=len(candidates),
-                                     gravity_fraction=peak, height_delta_mm=height)
-            if self.layout is not None:
-                self.path_metrics["clearance_mm"] = gap
-            print(f"Парный IK {rank}/{len(candidates)}, пик компенсации {peak:.0%}, "
-                  f"перепад высот до {height:.1f} мм", flush=True)
+            self.path_metrics = metrics
+            print(f"OMPL, минимальный запас {metrics['clearance_mm']:.1f} мм, "
+                  f"пик компенсации {metrics['gravity_fraction']:.0%}", flush=True)
             return path
-        raise Stop("collision" if candidates else "нет допустимого парного пути")
+        raise Stop(error)

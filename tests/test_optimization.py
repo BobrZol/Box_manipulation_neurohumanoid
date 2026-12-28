@@ -52,11 +52,17 @@ class OptimizationTests(unittest.TestCase):
         """
         first, second = np.ones(29), np.zeros(29)
         planner = MoveIt.__new__(MoveIt)
-        planner.layout = None
-        planner.check = Mock(side_effect=[None, Stop("collision"), None, None])
-        candidates = [(1., .4, 10., [second, first, first]),
-                      (2., .5, 10., [second, first, second])]
-        with patch("grasp.moveit.ranked_paths", return_value=candidates):
+        planner.layout = Mock()
+        planner.guard, planner.limits = Mock(), np.ones(14)
+        planner.solve = Mock(side_effect=Stop("IK"))
+        planner.check = Mock(side_effect=[None, None, None, Stop("collision"), None, None])
+        with patch("grasp.moveit.ranked_poses", return_value=[(1., first), (2., second)]), \
+                patch("grasp.moveit.path_cost", side_effect=[(1., .5, 0.), (2., .5, 0.)]), \
+                patch("grasp.moveit.StagedPlanner") as router:
+            router.return_value.plan.side_effect = [[second, first], [second, second]]
+            router.return_value.evaluate.side_effect = [
+                dict(cost=i, clearance_mm=20., gravity_fraction=.5) for i in [1., 2.]
+            ]
             path = planner.approach(second, [], model=Dynamics(URDF))
         self.assertIs(path[-1], second)
-        self.assertEqual(planner.check.call_count, 4)
+        self.assertEqual(planner.check.call_count, 6)
