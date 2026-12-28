@@ -5,9 +5,8 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from supportframe.geometry import Box
-
-from .controller import Command, Palm, Stop
+from .controller import Stop
+from .sensing import Scene
 
 SIDES = ("left", "right")
 LEGS = ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll")
@@ -19,71 +18,10 @@ JOINTS = [f"{side}_{part}_joint" for side in SIDES for part in ARMS]
 TIPS = [f"{side}_palm_ee" for side in SIDES]
 
 
-def rotation(matrix: list) -> np.ndarray:
-    """
-    Вход: matrix (list) — матрица 3×3.
-    Выход: ndarray — проверенная правая ортонормированная система.
-    Описание функции: отклоняет отражения и некорректную калибровку.
-    """
-    r = np.asarray(matrix, dtype=float)
-    if (r.shape != (3, 3) or not np.allclose(r.T @ r, np.eye(3), atol=1e-5)
-            or not np.isclose(np.linalg.det(r), 1.)):
-        raise Stop("invalid_rotation")
-    return r
-
-
-class Layout:
-    def __init__(self, box: Box, cfg: dict, clearance: float):
-        """
-        Вход: box (Box) — корпус, cfg (dict) — калибровка, clearance (float) — зазор в мм.
-        Выход: None.
-        Описание функции: выбирает боковые грани и строит системы раскрытых ладоней.
-        """
-        r = rotation(cfg["camera_rotation"])
-        self.center = r @ box.center + np.array(cfg["camera_xyz_mm"])
-        axes = r @ box.axes
-        self.up = axes[:, 2]
-        if self.up[2] < 0.98:
-            raise Stop("tilted_support")
-        index = int(np.argmax(np.abs(axes[1, :2])))
-        lateral = axes[:, index] * np.sign(axes[1, index])
-        self.inward = np.stack([-lateral, lateral])
-        self.half = box.size[index] / 2
-        self.height = box.size[2]
-        self.axes = axes
-        self.size = box.size.copy()
-        self.opened = box.opened
-        self.clamp_axis = index
-        self.clearance = clearance
-        self.rotations = []
-        self.offsets = np.asarray(cfg["contact_from_ee_mm"], dtype=float)
-        if self.offsets.shape != (2, 3) or not np.isfinite(self.offsets).all():
-            raise Stop("contact_offsets")
-        if min(self.height, box.size[1 - index]) < cfg["min_face_mm"]:
-            raise Stop("face_too_small")
-        for i, normal in enumerate(self.inward):
-            tangent = np.cross(normal, self.up)
-            contact = np.column_stack((tangent, normal, self.up))
-            self.rotations.append(contact @ rotation(cfg["contact_R_ee"][i]))
-
-    def targets(self, cmd: Command) -> list[tuple[np.ndarray, np.ndarray]]:
-        """
-        Вход: cmd (Command) — сближение каждой ладони и общая высота.
-        Выход: list[tuple[ndarray, ndarray]] — позиции EE в м и кватернионы XYZW.
-        Описание функции: превращает ход ладоней в парные цели MoveIt.
-        """
-        goals = []
-        for i, r in enumerate(self.rotations):
-            distance = self.half + self.clearance - cmd.inward_mm[i]
-            tip = self.center + self.up * cmd.height_mm - self.inward[i] * distance
-            goals.append(((tip - r @ self.offsets[i]) / 1000, Rotation.from_matrix(r).as_quat()))
-        return goals
-
-
 class Dynamics:
-    def __init__(self, urdf: Path, cfg: dict):
+    def __init__(self, urdf: Path):
         """
-        Вход: urdf (Path) — модель Inspire FTP, cfg (dict) — измеренные поправки.
+        Вход: urdf (Path) — модель Inspire FTP.
         Выход: None.
         Описание функции: сопоставляет индексы SDK с суставами Pinocchio по именам.
         """
@@ -100,10 +38,6 @@ class Dynamics:
             joint = self.model.joints[self.model.getJointId(name)]
             self.iq.append(joint.idx_q)
             self.iv.append(joint.idx_v)
-        self.cfg = cfg
-        self.bias = np.asarray(cfg["tau_bias_nm"], float)
-        if self.bias.shape != (14,) or not np.isfinite(self.bias).all():
-            raise Stop("tau_bias")
 
     def update(self, measured: np.ndarray) -> np.ndarray:
         """
@@ -120,38 +54,101 @@ class Dynamics:
         self.gravity = gravity[self.iv[15:]]
         return self.gravity
 
-    def observe(self, layout: Layout, tau: np.ndarray, pads: list) -> list[Palm]:
+    def camera(self) -> tuple:
         """
-        Вход: layout (Layout) — геометрия, tau (ndarray) — моменты 14 приводов,
-        pads (list) — касание, сила и смещение по каждой ладони.
-        Выход: list[Palm] — измеренное состояние двух контактов.
-        Описание функции: оценивает квазистатическую силу через Jᵀ после вычитания тяжести.
+        Вход: self (Dynamics) — FK после update.
+        Выход: tuple — R и t оптической системы в pelvis, мм.
+        Описание функции: преобразует оси optical (вправо, вниз, вперёд) в оси URDF.
         """
-        residual = tau - self.gravity - self.bias
-        result = []
-        for side, tip in enumerate(TIPS):
-            sl = slice(7 * side, 7 * side + 7)
-            frame = self.model.getFrameId(tip)
-            pose = self.data.oMf[frame]
-            offset = pose.rotation @ layout.offsets[side] / 1000
-            point = (pose.translation + offset) * 1000
-            jac = self.pin.getFrameJacobian(
-                self.model, self.data, frame, self.pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-            )[:, self.iv[15:][sl]]
-            linear = jac[:3] - self.pin.skew(offset) @ jac[3:]
-            force, _, rank, singular = np.linalg.lstsq(linear.T, residual[sl], rcond=None)
-            if rank < 3 or singular[-1] < self.cfg["min_singular_m"]:
-                raise Stop("singular_contact")
-            if np.linalg.norm(linear.T @ force - residual[sl]) > self.cfg["max_residual_nm"]:
-                raise Stop("unreliable_load")
-            direction = layout.inward[side]
-            contact, pressure, drift = pads[side]
-            normal = float(force @ direction)
-            if abs(normal - pressure) > self.cfg["max_disagreement_n"]:
-                raise Stop("force_disagreement")
-            delta = point - layout.center
-            result.append(Palm(
-                contact, pressure, float(force @ layout.up), float(delta @ layout.up),
-                float(delta @ direction + layout.half + layout.clearance), drift,
-            ))
-        return result
+        link = self.data.oMf[self.model.getFrameId("d435_link")]
+        optical = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]])
+        return link.rotation @ optical, link.translation.copy() * 1000
+
+    def palms(self) -> np.ndarray:
+        """
+        Вход: self (Dynamics) — текущая FK.
+        Выход: ndarray — положения двух palm_ee в мм.
+        Описание функции: измеряет фактический подъём по энкодерам.
+        """
+        return np.array([self.data.oMf[self.model.getFrameId(t)].translation for t in TIPS]) * 1000
+
+
+URDF = (Path(__file__).resolve().parents[1] / "external/unitreeG1_action_API/src"
+        / "g1_robot_description/urdf/g1_29dof_rev_1_0_with_inspire_hand_FTP.urdf")
+
+
+class Layout:
+    def __init__(self, scene: Scene, args):
+        """
+        Вход: scene (Scene) — измерения, args (Namespace) — габариты и высота подхода.
+        Выход: None.
+        Описание функции: привязывает рабочую полосу ладоней к корпусу ниже клапанов.
+        """
+        self.up, self.side = scene.up, scene.side
+        self.axes = np.column_stack((-scene.front, -scene.side, scene.up))
+        self.inward = np.stack((self.side, -self.side))
+        if abs(scene.front[0]) < .74:
+            raise Stop("ambiguous_front")
+        # Оцениваем корпус по нижней части, исключая верхние клапаны.
+        h = scene.xyz @ self.up - scene.level
+        band = scene.mask & (h > 10) & (h < args.height + 45)
+        if band.sum() < 200:
+            raise Stop("no_body")
+        if band[0].any() or band[-1].any():
+            raise Stop("vertical_crop")
+        if np.percentile(h[scene.face], 98) < args.height + 45:
+            raise Stop("no_flap_clearance")
+        # У края RealSense часто отсутствует глубина даже внутри цветной маски.
+        rows = np.flatnonzero(band.any(axis=1))
+        silhouette = scene.mask[rows]
+        left, right = silhouette[:, :3].any(), silhouette[:, -3:].any()
+        if left and right:
+            raise Stop("both_sides_missing")
+        points = scene.xyz[band] @ self.axes
+        lo, hi = np.percentile(points, [1, 99], axis=0)
+        if left or right:
+            if not args.width or args.width < hi[1] - lo[1]:
+                raise Stop("supply_actual_width_mm")
+            if left:
+                hi[1] = lo[1] + args.width
+            else:
+                lo[1] = hi[1] - args.width
+        elif args.width and abs(args.width - (hi[1]-lo[1])) > 20:
+            raise Stop("width_mismatch")
+        self.width = args.width or float(hi[1] - lo[1])
+        if self.width < 80 or self.width + 60 > args.span:
+            raise Stop("invalid_span")
+        # Глубина нужна для положения контакта, когда задняя стенка не видна.
+        depth = args.depth
+        if hi[0] - lo[0] > depth + 25:
+            raise Stop("depth_mismatch")
+        self.center = self.axes @ np.array([lo[0] + depth/2, (lo[1]+hi[1])/2,
+                                            scene.level + args.height])
+        self.height = args.height
+        self.size = np.array([depth, self.width, 2 * args.height])
+        table = scene.xyz[scene.table] @ self.axes
+        lower, upper = np.percentile(table, [1, 99], axis=0)
+        base = self.center @ self.axes
+        lower[:2] = np.minimum(lower[:2], base[:2]-self.size[:2]/2) - 30
+        upper[:2] = np.maximum(upper[:2], base[:2]+self.size[:2]/2) + 30
+        # Наблюдаемая верхняя часть, включая выступающие клапаны.
+        upper_mask = scene.mask & (h > args.height + 45)
+        self.flaps = None
+        if upper_mask.sum() > 100:
+            top = scene.xyz[upper_mask] @ self.axes
+            a, b = np.percentile(top, [1, 99], axis=0)
+            a[2] = scene.level + args.height + 45
+            self.flaps = (self.axes @ ((a+b)/2), np.maximum(b-a, 5.) + 8.)
+        self.table_center = self.axes @ np.r_[(lower[:2]+upper[:2])/2, scene.level-25]
+        self.table_size = np.r_[upper[:2]-lower[:2], 60.]
+        # +X palm_ee вдоль пальцев, +Y у левой и -Y у правой направлены наружу.
+        self.quat = Rotation.from_matrix(self.axes).as_quat()
+
+    def targets(self, gaps: np.ndarray, lift: float, retreat: float = 0.) -> list:
+        """
+        Вход: gaps (ndarray) — расстояния ладоней от оси, lift, retreat (float) — мм.
+        Выход: list — позиции в метрах и кватернионы XYZW.
+        Описание функции: формирует симметричные цели вдоль стола с независимым ходом.
+        """
+        center = self.center + lift*self.up - retreat*self.axes[:, 0]
+        return [((center-n*gap)/1000, self.quat) for n, gap in zip(self.inward, gaps)]
