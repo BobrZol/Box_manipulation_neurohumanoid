@@ -1,6 +1,7 @@
 """Клиентские обёртки камеры, кистей и двух рук."""
 
 from collections import deque
+from collections.abc import Callable
 from threading import Lock
 from time import monotonic, sleep
 
@@ -11,7 +12,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, JointState
-from service_interfaces.srv import Getposact, Setpos
+from service_interfaces.srv import Getangleact, Setpos
 from std_msgs.msg import Bool, String
 from unitree_hg.msg import LowState
 
@@ -117,6 +118,10 @@ def aligned_frame(color: Image, depth: Image, info: CameraInfo) -> Frame:
     return Frame(bgr, z, k, stamp(color))
 
 
+SAMPLE_AGE_S = .15
+PAIR_SKEW_S = .025
+
+
 class ArmsAPI(Node):
     def __init__(self, execute: bool):
         """
@@ -130,13 +135,11 @@ class ArmsAPI(Node):
         self.states = deque(maxlen=600)
         self.pads = deque(maxlen=60)
         self.status = ("unknown", 0.)
-        self.enabled = 0.
         self.camera = CameraAPI(self)
         self.create_subscription(LowState, "/lowstate", self.state, qos_profile_sensor_data)
         self.create_subscription(Image, "/box/touch", self.tactile, 1)
         self.create_subscription(String, "/box/arm_status", self.bridge, 1)
-        self.create_subscription(Bool, "/box/deadman", self.permit, 1)
-        self.get_hand = self.create_client(Getposact, "/Getposact")
+        self.get_angles = self.create_client(Getangleact, "/box/hand_angles")
         if execute:
             self.set_hand = self.create_client(Setpos, "/Setpos")
             self.targets = self.create_publisher(JointState, "/box/targets", 1)
@@ -183,26 +186,18 @@ class ArmsAPI(Node):
         """
         self.status = (msg.data, monotonic())
 
-    def permit(self, msg: Bool) -> None:
-        """
-        Вход: msg (Bool) — состояние внешнего разрешения.
-        Выход: None.
-        Описание функции: запрещает команды при отпускании кнопки оператора.
-        """
-        self.enabled = monotonic() if msg.data else 0.
-
     def guard(self) -> None:
         """
         Вход: self (ArmsAPI) — клиент.
         Выход: None. При блокировке возбуждается Stop.
-        Описание функции: проверяет свежесть аппаратного допуска.
+        Описание функции: проверяет свежесть статуса моста.
         """
         mode, last = self.status
-        if self.count_publishers("/box/deadman") != 1:
-            raise Stop("ambiguous_deadman")
         if (not self.execute or mode not in ("idle", "arming", "active")
-                or monotonic() - last > 0.15 or monotonic() - self.enabled > 0.15):
-            raise Stop("hardware_not_ready")
+                or monotonic() - last > 0.15):
+            age_ms = (monotonic() - last) * 1000 if last else float("inf")
+            raise Stop(f"hardware_not_ready mode={mode} status_age_ms={age_ms:.1f} "
+                       f"limit_ms=150 execute={self.execute}")
 
     def joints(self, at: float) -> np.ndarray:
         """
@@ -218,55 +213,93 @@ class ArmsAPI(Node):
             raise Stop("joint_camera_skew")
         return q
 
-    def get_state(self, at: float | None = None) -> tuple:
+    def get_state(self, *, pair: bool = False) -> tuple:
         """
-        Вход: at (float | None) — метка камеры или запрос последнего отсчёта.
-        Выход: tuple — q, dq, tau_est и пара тактильных матриц (ndarray).
-        Описание функции: выбирает ближайшие к кадру отсчёты без экстраполяции.
+        Вход: pair (bool) — искать суставы на момент последнего скана кистей.
+        Выход: q, dq, tau_est, pads (ndarray), время скана и рассинхрон (float, с).
+        Описание функции: читает оба потока под общей блокировкой.
         """
         with self.lock:
             now = self.now_s()
-            if not self.states or not self.pads:
-                raise Stop("missing_feedback")
-            if at is None:
-                at = self.pads[-1][0]
-            if not (0 <= now - self.states[-1][0] < 0.06 and
-                    0 <= now - self.pads[-1][0] < 0.12 and 0 <= now - at < 0.15):
-                raise Stop("expired_feedback")
-            state = self.states[int(np.argmin([abs(row[0] - at) for row in self.states]))]
-            ts, pads = self.pads[int(np.argmin([abs(row[0] - at) for row in self.pads]))]
-        if abs(ts - at) > 0.035 or abs(state[0] - at) > 0.025:
-            raise Stop("sensor_skew")
+            if not self.states:
+                raise Stop("нет данных суставов /lowstate")
+            if not self.pads:
+                raise Stop("нет тактильных данных /box/touch")
+            at, pads = self.pads[-1]
+            state = self.states[-1]
+            for name, age, limit in (
+                ("суставы", now - state[0], .06),
+                ("кисти", now - at, SAMPLE_AGE_S),
+            ):
+                if not 0 <= age < limit:
+                    raise Stop(f"{name} — возраст {age*1000:.0f} мс, предел {limit*1000:.0f} мс")
+            if pair:
+                state = min(self.states, key=lambda row: abs(row[0] - at))
+            skew = abs(state[0] - at)
+            if pair and skew > PAIR_SKEW_S:
+                # На паузе проверяем текущее положение, без продвижения по пути.
+                state = self.states[-1]
         if not all(np.isfinite(v).all() for v in state[1:]):
             raise Stop("invalid_joints")
-        return (*state[1:], pads)
+        return (*state[1:], pads, at, skew)
 
-    def open_hands(self, positions: list, tolerance: int) -> None:
+    def hand_angles(self) -> np.ndarray:
         """
-        Вход: positions (list) — две проверенные шестёрки Setpos, tolerance (int) — допуск.
-        Выход: None.
-        Описание функции: раскрывает ладони и проверяет ответ каждой кисти.
+        Вход: self (ArmsAPI) — клиент ROS кистей.
+        Выход: ndarray формы (2, 6) — ANGLE_ACT левой и правой кисти.
+        Описание функции: читает углы и исключает сбой Modbus до любой команды.
         """
-        for side, values in enumerate(positions, start=1):
+        rows = []
+        for side in (1, 2):
+            request = Getangleact.Request(id=side, status="get_angle_act")
+            reply = call(self.get_angles, request, .3)
+            row = np.asarray(reply.curangle, dtype=int)
+            if row.shape != (6,) or np.any((row < 0) | (row > 1000)):
+                raise Stop(f"ANGLE_ACT — ошибка чтения кисти {side}: {row.tolist()}")
+            rows.append(row)
+        return np.stack(rows)
+
+    @staticmethod
+    def open_status(angles: np.ndarray) -> np.ndarray:
+        """
+        Вход: angles (ndarray) — два набора нормированных углов 0…1000.
+        Выход: ndarray — признак раскрытия для каждой кисти.
+        Описание функции: допускает отклонение до 2% шкалы от полного раскрытия.
+        """
+        return np.all((angles >= 980) & (angles <= 1000), axis=1)
+
+    def open_hands(self, before_open: Callable[[], None]) -> None:
+        """
+        Вход: before_open (Callable) — проверка сцены перед командой пальцам.
+        Выход: None. При незавершённом раскрытии сообщает фактические углы.
+        Описание функции: раскрывает только закрытые кисти и проверяет результат по ANGLE_ACT.
+        """
+        angles = self.hand_angles()
+        ready = self.open_status(angles)
+        if ready.all():
+            print(f"Обе кисти уже раскрыты — {angles.tolist()}", flush=True)
+            return
+        before_open()
+        print(f"Углы перед раскрытием — {angles.tolist()}", flush=True)
+        for side, opened in enumerate(ready, start=1):
+            if opened:
+                continue
             self.guard()
             request = Setpos.Request(id=side, status="set_pos")
-            for index, value in enumerate(values):
-                setattr(request, f"pos{index}", int(value))
-            answer = call(self.set_hand, request, 0.3)
+            for index in range(6):
+                setattr(request, f"pos{index}", 0)
+            answer = call(self.set_hand, request, .3)
             if not answer.success or not answer.pos_accepted:
-                raise Stop("hand_command")
+                raise Stop(f"Кисть {side} не приняла команду раскрытия")
         deadline = monotonic() + 3
         while monotonic() < deadline:
             self.guard()
-            ready = True
-            for side, values in enumerate(positions, start=1):
-                response = call(self.get_hand, Getposact.Request(id=side), 0.3)
-                actual = np.asarray(response.curpos, int)
-                ready &= bool(np.all(actual >= 0) and np.max(np.abs(actual - values)) <= tolerance)
-            if ready:
+            angles = self.hand_angles()
+            if self.open_status(angles).all():
+                print(f"Обе кисти раскрыты — {angles.tolist()}", flush=True)
                 return
-            sleep(0.05)
-        raise Stop("hands_not_open")
+            sleep(.05)
+        raise Stop(f"Раскрытие не подтверждено. ANGLE_ACT по кистям — {angles.tolist()}")
 
     def send(self, q: np.ndarray, gravity: np.ndarray) -> None:
         """

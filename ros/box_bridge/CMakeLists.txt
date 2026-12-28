@@ -29,7 +29,7 @@ string(REPLACE "private:" "private:\n#include \"palms.inc\"" code "${code}")
 string(REPLACE "Setpos_Server = this->create_service"
   "start_palms();\n        Setpos_Server = this->create_service" code "${code}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/hands.cpp"
-  "#include <sensor_msgs/msg/image.hpp>\n#include <array>\n#include <cstring>\n${code}")
+  "#include <sensor_msgs/msg/image.hpp>\n#include <future>\n#include <array>\n#include <cstring>\n${code}")
 add_executable(box_hands "${CMAKE_CURRENT_BINARY_DIR}/hands.cpp")
 target_include_directories(box_hands PRIVATE src "${MODBUS_INCLUDE_DIR}")
 target_link_libraries(box_hands ${MODBUS})

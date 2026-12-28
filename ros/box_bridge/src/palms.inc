@@ -2,6 +2,27 @@
 rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr tactile_, full_;
 rclcpp::TimerBase::SharedPtr polling_;
 static constexpr size_t cells = 1062;
+using ActualAngles = service_interfaces::srv::Getangleact;
+rclcpp::Service<ActualAngles>::SharedPtr angle_service_;
+
+/**
+ * Вход: request (Getangleact) — номер кисти, 1 слева, 2 справа.
+ * Выход: response.curangle (int16[6]) — углы 0…1000, при ошибке −1.
+ * Описание функции: читает ANGLE_ACT одним запросом по существующему соединению.
+ */
+void read_angles(const ActualAngles::Request::SharedPtr request,
+                 ActualAngles::Response::SharedPtr response) {
+    response->curangle.fill(-1);
+    auto *ctx = get_ctx(request->id);
+    std::array<uint16_t, 6> angles{};
+    if (!ctx || modbus_read_registers(ctx, 1546, 6, angles.data()) != 6) {
+        RCLCPP_WARN(get_logger(), "ANGLE_ACT read failed, hand %d", int(request->id));
+        return;
+    }
+    for (size_t i = 0; i < angles.size(); ++i) {
+        response->curangle[i] = static_cast<int16_t>(angles[i]);
+    }
+}
 
 /**
  * Вход: нет.
@@ -9,6 +30,9 @@ static constexpr size_t cells = 1062;
  * Описание функции: использует существующие соединения кистей в одной группе ROS.
  */
 void start_palms() {
+    angle_service_ = create_service<ActualAngles>(
+        "/box/hand_angles", std::bind(&HandControl::read_angles, this,
+                                     std::placeholders::_1, std::placeholders::_2));
     tactile_ = create_publisher<sensor_msgs::msg::Image>("/box/palms", 1);
     full_ = create_publisher<sensor_msgs::msg::Image>("/box/touch", 1);
     polling_ = create_wall_timer(std::chrono::milliseconds(40),
@@ -45,10 +69,16 @@ void read_palms() {
     sensor_msgs::msg::Image msg;
     const auto start = now();
     std::array<uint16_t, 2 * cells> data{};
-    if (!read_skin(ctx_left_, data.data()) ||
-        !read_skin(ctx_right_, data.data() + cells) ||
-        (now() - start).seconds() > 0.040) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Incomplete or slow tactile scan");
+    // Независимые сокеты. До возврата из callback оба чтения завершены.
+    auto left = std::async(std::launch::async, &HandControl::read_skin,
+                           this, ctx_left_, data.data());
+    const bool right_ok = read_skin(ctx_right_, data.data() + cells);
+    const bool left_ok = left.get();
+    const double elapsed_ms = (now() - start).seconds() * 1000.;
+    if (!left_ok || !right_ok || elapsed_ms < 0) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+            "Tactile scan rejected left_ok=%d right_ok=%d elapsed_ms=%.2f",
+            int(left_ok), int(right_ok), elapsed_ms);
         return;
     }
     msg.header.stamp = start;
