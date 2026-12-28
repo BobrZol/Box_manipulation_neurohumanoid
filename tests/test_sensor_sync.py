@@ -20,6 +20,7 @@ class SensorSync(unittest.TestCase):
         """
         s = self.s = Session.__new__(Session)
         s.active = False
+        s.above_table = False
         s.start = np.zeros(29)
         s.goal = s.start.copy()
         s.gaps = np.ones(2)
@@ -101,7 +102,7 @@ class SensorSync(unittest.TestCase):
         s.phase = "spread"
         s.move = Mock()
         s.move.guard.names = ["right_little_2"]
-        s.move.guard.distances.return_value = np.array([-14.])
+        s.move.guard.planes.return_value = (np.array([-14.]), np.array([32.]))
         s.dyn.palms.return_value = np.zeros((2, 3))
         with self.assertRaisesRegex(Stop, "table_clearance"):
             s.sample()

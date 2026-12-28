@@ -21,11 +21,22 @@ class StageChecks(unittest.TestCase):
         """
         s = self.s = Session.__new__(Session)
         s.active = False
+        s.contact_issue = None
+        s.split = 2
+        s.stages = {"raise": 1}
         s.api, s.move, s.event = Mock(), Mock(), Mock()
         s.dyn = Mock()
         s.move.guard.gap.return_value = 30.
+        s.move.guard.reach = 135.
+        s.move.guard.drop = 49.
+        s.move.guard.reserve = 45.
+        s.move.guard.inset = 44.
+        s.move.guard.thumb_reach = 29.
+        s.move.guard.planes.return_value = (np.array([30.]), np.array([30.]))
+        s.move.path_metrics = {"stages": s.stages}
         s.args = SimpleNamespace(span=400, height=85, depth=200, execute=True, out=Path("."))
-        s.capture = Mock(return_value=Mock(obstacle_mask=None, wall_low_mm=20))
+        s.geometry_args = s.args
+        s.capture = Mock(return_value=Mock(wall_low_mm=20))
         s.api.joints.return_value = np.zeros(29)
         s.move.approach.return_value = [np.zeros(29), np.ones(29) * .01]
         self.layout = Mock(width=340, contact_issue=None, spread_center=np.zeros(3))
@@ -83,7 +94,7 @@ class StageChecks(unittest.TestCase):
             path = self.s.prepare()
         self.assertEqual(len(path), 2)
         self.assertEqual(len(path), self.s.split)
-        self.assertFalse(self.s.contact_visible)
+        self.assertTrue(self.s.contact_issue)
 
     def test_collision(self):
         """
@@ -113,7 +124,7 @@ class StageChecks(unittest.TestCase):
             scene = SimpleNamespace(
                 xyz=xyz, up=np.array([0., 0., 1.]), level=0.,
                 front=np.array([-1., 0., 0.]), side=np.array([0., -1., 0.]),
-                mask=mask, face=mask, table=z == 0, obstacle_mask=None,
+                mask=mask, face=mask, table=z == 0,
             )
             layout = Layout(scene, args)
             self.assertIsNone(layout.width)
@@ -139,9 +150,68 @@ class StageChecks(unittest.TestCase):
         current = Mock(width=None, side=s.layout.side, spread_center=np.array([0., 70., 0.]))
         with patch("grasp.session.Layout", return_value=current):
             s.verify_scene([np.zeros(29)])
-            self.assertFalse(s.contact_visible)
+            self.assertTrue(s.contact_issue)
             s.move.check.assert_called_once()
             s.move.check.side_effect = Stop("collision")
             with self.assertRaisesRegex(Stop, "collision"):
                 s.verify_scene([np.zeros(29)])
+        s.api.send.assert_not_called()
+
+    def test_automatic_scan(self):
+        """
+        Вход: self (StageChecks) — ширина известна, глубина неизвестна.
+        Выход: None.
+        Описание функции: строит подвод к первому касанию без выдуманной глубины.
+        """
+        s = self.s
+        s.args.execute = False
+        s.args.depth = None
+        s.move.solve.return_value = np.ones(29) * .01
+        with patch("grasp.session.Layout", return_value=self.layout), patch("numpy.save"):
+            path = s.prepare()
+        self.assertTrue(s.scan_depth)
+        self.assertLess(s.split, len(path))
+        self.assertIsNone(s.args.depth)
+        self.assertEqual(s.first_station, -44.)
+        self.assertEqual(s.geometry_args.height, 119)
+        s.api.send.assert_not_called()
+
+    def test_recheck_boundary(self):
+        """
+        Вход: self (StageChecks) — повторная сцена и граница разведения.
+        Выход: None.
+        Описание функции: отделяет коллизию после разведения от отказа на самом разведении.
+        """
+        s = self.s
+        s.layout = self.layout
+        s.layout.side = np.array([0., -1., 0.])
+        s.planned_scene = SimpleNamespace(up=np.array([0., 0., 1.]), level=0.)
+        s.measure_scene = Mock(return_value=s.planned_scene)
+        points = [np.zeros(29)] * 3
+        with patch("grasp.session.Layout", return_value=self.layout):
+            s.move.check.side_effect = [None, None, Stop("collision")]
+            s.verify_scene(points)
+            self.assertIn("коллизия", s.contact_issue)
+            self.assertEqual(s.event.call_args.kwargs["rechecked_points"], 2)
+            s.move.check.side_effect = [None, Stop("collision")]
+            with self.assertRaisesRegex(Stop, "collision"):
+                s.verify_scene(points)
+            s.move.check.side_effect = None
+            s.move.guard.planes.return_value = (np.array([40.]), np.array([-1.]))
+            with self.assertRaisesRegex(Stop, "table_clearance"):
+                s.verify_scene(points)
+        s.api.send.assert_not_called()
+
+    def test_planner_exit(self):
+        """
+        Вход: self (StageChecks) — завершившийся процесс MoveIt до появления сервисов.
+        Выход: None.
+        Описание функции: исключает бесконечное ожидание отсутствующего процесса.
+        """
+        s = self.s
+        s.move.valid.wait_for_service.return_value = False
+        with patch.dict("os.environ", BOX_PLANNER_PID="123"), \
+                patch("grasp.session.os.kill", side_effect=ProcessLookupError):
+            with self.assertRaisesRegex(Stop, "moveit.log"):
+                s.prepare()
         s.api.send.assert_not_called()

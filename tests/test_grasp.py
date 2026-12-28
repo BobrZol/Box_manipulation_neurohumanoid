@@ -104,17 +104,16 @@ class GraspTests(unittest.TestCase):
         face = abs(y) < 150
         scene = SimpleNamespace(xyz=xyz, up=np.array([0., 0., 1.]), level=0.,
                                 front=np.array([-1., 0., 0.]), side=np.array([0., -1., 0.]),
-                                mask=face, face=face, table=z == 0, obstacle_mask=None)
+                                mask=face, face=face, table=z == 0)
         args = SimpleNamespace(span=650, height=85, width=None, depth=None)
         layout = Layout(scene, args)
         gaps = np.array([300., 300.])
         actual = np.array([p for p, _ in layout.spread_targets(gaps)])
         np.testing.assert_allclose(actual, [[.33, .3, .085], [.33, -.3, .085]])
-        with self.assertRaisesRegex(Stop, "unknown_contact_depth"):
-            layout.targets(gaps, 0.)
+        self.assertIsNone(layout.depth)
         args.depth = 240
         known = Layout(scene, args)
-        np.testing.assert_allclose([p for p, _ in known.targets(gaps, 0., 190)], actual)
+        np.testing.assert_allclose([p for p, _ in known.stations(gaps, np.full(2, -70.))], actual)
 
     def test_spread_offsets(self):
         """
@@ -136,7 +135,7 @@ class GraspTests(unittest.TestCase):
             for height in (65, 85, 105):
                 layout.set_spread(offset, height)
                 spread = [p for p, _ in layout.spread_targets(gaps)]
-                start = layout.targets(gaps, height-85, offset+100)
+                start = layout.stations(gaps, np.full(2, -offset), height-85)
                 np.testing.assert_allclose(spread, [p for p, _ in start])
                 self.assertGreater(spread[0][1], spread[1][1])
 
@@ -147,14 +146,14 @@ class GraspTests(unittest.TestCase):
         Описание функции: проверяет зеркальность каждого шага и нагрузку в середине.
         """
         from grasp.robot import Dynamics, URDF
-        from grasp.paired import MIRROR, paired_path, path_cost
+        from grasp.paired import MIRROR, interpolate, path_cost
 
         model = Dynamics(URDF)
         q = np.zeros(29)
         end = q.copy()
         end[15:22] = [.2, .2, .5, .7, -.3, -.5, -1.]
         end[22:] = MIRROR * end[15:22]
-        path = np.array(paired_path(q, end, model, .75, 0.))
+        path = np.array([q, *interpolate(q, end)])
         np.testing.assert_allclose(path[:, 15:22] * MIRROR, path[:, 22:])
         np.testing.assert_allclose(path[-1], end)
         self.assertLessEqual(abs(np.diff(path, axis=0)).max(), .007001)
