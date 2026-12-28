@@ -74,13 +74,34 @@ class Viewer(BaseHTTPRequestHandler):
         Выход: None.
         Описание функции: отдаёт последнюю панель без доступа к диску и командам.
         """
-        if self.path == "/view.jpg":
+        if self.path.partition("?")[0] == "/view.jpg":
             data, mime = Viewer.jpeg, "image/jpeg"
         else:
-            data = (b'<body style="background:#12181f"><img width="100%" src="/view.jpg">'
-                    b'<script>setInterval(()=>document.images[0].src="/view.jpg",1000)</script>')
+            data = """<!doctype html><meta charset="utf-8">
+<body style="background:#12181f;color:white;font:18px sans-serif">
+<div id="status">Ожидаю первый кадр YOLO…</div>
+<img id="frame" style="max-width:100%" hidden>
+<script>
+const frame = document.getElementById("frame");
+const info = document.getElementById("status");
+function refresh() {
+    const next = new Image();
+    next.onload = () => {
+        frame.src = next.src;
+        frame.hidden = false;
+        info.textContent = "";
+        setTimeout(refresh, 1000);
+    };
+    next.onerror = () => {
+        info.textContent = "Нет нового изображения. Повтор через секунду…";
+        setTimeout(refresh, 1000);
+    };
+    next.src = "/view.jpg?t=" + Date.now();
+}
+refresh();
+</script>""".encode()
             mime = "text/html"
-        self.send_response(200)
+        self.send_response(200 if data else 503)
         self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -105,3 +126,35 @@ def serve(port: int):
     server = ThreadingHTTPServer(("127.0.0.1", port), Viewer)
     Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+def save_masks(folder, frame, detector, reason: str = "") -> np.ndarray:
+    """
+    Вход: folder (Path), frame (Frame), detector (Segmenter), reason (str) — причина отказа.
+    Выход: ndarray — панель BGR со всеми исходными масками и оценками.
+    Описание функции: сохраняет сегментацию до фильтрации, включая неудачные кадры.
+    """
+    image = frame.bgr.copy()
+    colors = [(203, 212, 38), (36, 165, 255), (218, 98, 238), (80, 220, 130)]
+    if detector.masks is not None:
+        for i, (mask, score) in enumerate(zip(detector.masks, detector.scores)):
+            if not mask.any():
+                continue
+            color = colors[i % len(colors)]
+            image[mask] = image[mask] * .6 + np.array(color) * .4
+            contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL,
+                                           cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(image, contours, -1, color, 2)
+            x, y, _, _ = cv2.boundingRect(max(contours, key=cv2.contourArea))
+            pos = (min(x + 4, image.shape[1] - 100), max(20, y + 19))
+            text = f"#{i+1} {score:.2f}"
+            cv2.putText(image, text, pos, 0, .56, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(image, text, pos, 0, .56, color, 1, cv2.LINE_AA)
+    image = cv2.copyMakeBorder(image, 0, 40, 0, 0, cv2.BORDER_CONSTANT, value=(30, 24, 18))
+    line = f"YOLO  {len(detector.scores)}   /   {detector.decision}   {reason}"
+    cv2.putText(image, line, (10, len(image)-13), 0, .56, (240, 240, 240), 1, cv2.LINE_AA)
+    folder.mkdir(exist_ok=True, parents=True)
+    path = folder / f"{frame.time_s:.6f}.jpg"
+    if not cv2.imwrite(str(path), image):
+        raise OSError(path)
+    return image

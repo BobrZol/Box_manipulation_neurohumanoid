@@ -16,7 +16,7 @@ from .controller import Stop
 from .ros_io import aligned_frame, stamp
 from unitree_hg.msg import LowState
 
-from .display import draw
+from .display import draw, save_masks
 from .robot import Dynamics, URDF
 from .sensing import observe
 
@@ -32,13 +32,13 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("folder", type=Path)
     parser.add_argument("--samples", type=int, default=10)
-    parser.add_argument("--conf", type=float, default=0.35)
+    parser.add_argument("--conf", type=float, default=0.50)
     parser.add_argument("--red-gain", type=float, default=G1_RED_GAIN)
     args = parser.parse_args()
     if not 0 < args.conf <= 1:
         parser.error("Порог должен быть больше 0 и не выше 1")
     out = args.folder / "inspection" / f"red-{args.red_gain}-conf-{args.conf}"
-    out.mkdir(exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     topics = ["image_raw", "depth/image_raw", "camera_info"]
     paths = ["/camera/down/" + name for name in topics]
     frames = {}
@@ -65,11 +65,12 @@ def main() -> None:
             messages.append(deserialize_message(data, kind))
         color, depth, info = messages
         result = {"frame": int(i), "stamp": stamp(color)}
+        frame = None
         detector.scores = []
         try:
             frame = aligned_frame(color, depth, info)
             mask, confidence = detector.predict(frame.bgr, frame.depth_mm)
-            result.update(confidence=confidence, merged=len(detector.scores) == 2)
+            result.update(confidence=confidence, merged=detector.decision == "merged")
             cv2.imwrite(str(out / f"{i}.png"), mask.astype(np.uint8) * 255)
             with sqlite3.connect(db.resolve().as_uri() + "?mode=ro") as conn:
                 state = conn.execute("""SELECT data FROM messages JOIN topics ON topics.id=topic_id
@@ -86,6 +87,9 @@ def main() -> None:
             cv2.imwrite(str(out / f"{i}.jpg"), draw(scene))
         except (Rejected, Stop) as error:
             result["rejected"] = str(error)
+        if frame is not None:
+            result["selection"] = detector.decision
+            save_masks(out / "segmentation", frame, detector, result.get("rejected", ""))
         result["scores"] = detector.scores
         print(json.dumps(result), flush=True)
 

@@ -44,50 +44,48 @@ class Frame:
 G1_RED_GAIN = 1.27
 
 
+def rear_strip(strip: np.ndarray, body: np.ndarray, depth: np.ndarray) -> bool:
+    """
+    Вход: strip, body (ndarray) — верхняя и основная маски, depth (ndarray) — мм.
+    Выход: bool — подтверждён ли дальний фрагмент у верхней границы.
+    Описание функции: сравнивает глубины внутри двух масок вдали от шумного шва.
+    """
+    height, width = strip.shape
+    rows, cols = np.nonzero(strip)
+    if (not strip[0].any() or rows.max() >= height * .08 or
+            np.ptp(cols) < 6 * (rows.max() + 1) or body.sum() < height * width * .2):
+        return False
+    x = np.flatnonzero(strip.any(axis=0) & body.any(axis=0))
+    if len(x) < max(48, .95 * strip.any(axis=0).sum()):
+        return False
+    edge = height - 1 - strip[::-1].argmax(axis=0)[x]
+    upper, lower = edge - 8, edge + 10
+    valid = (upper >= 0) & (lower < height)
+    x, upper, lower = x[valid], upper[valid], lower[valid]
+    back = depth[upper, x].astype(float)
+    front = depth[lower, x].astype(float)
+    good = (strip[upper, x] & body[lower, x] & (front > 120) & (front < 2000)
+            & (back > 120) & (back < 2000))
+    if good.sum() < max(48, .5 * strip.any(axis=0).sum()):
+        return False
+    delta = (back - front)[good]
+    return bool(np.mean(delta > 50) >= .8 and np.percentile(delta, 5) >= -20)
+
+
 def select_box(masks: np.ndarray, scores: np.ndarray,
-               depth_mm: np.ndarray | None) -> tuple[np.ndarray, float]:
+               depth_mm: np.ndarray | None = None) -> tuple[np.ndarray, float]:
     """
-    Вход: masks (ndarray) — маски YOLO, scores (ndarray) — их оценки,
-    depth_mm (ndarray | None) — совмещённая глубина в миллиметрах.
-    Выход: tuple[ndarray, float] — маска и оценка основной части.
-    Описание функции: присоединяет узкую верхнюю часть при непрерывной глубине.
+    Вход: masks (ndarray) — маски YOLO, scores (ndarray) — оценки частей,
+    depth_mm (ndarray | None) — глубина для совместимости, на объединение не влияет.
+    Выход: tuple[ndarray, float] — общая маска и максимальная оценка части.
+    Описание функции: объединяет все обнаруженные части единственной коробки.
     """
-    if len(masks) != len(scores) or not masks.any(axis=(1, 2)).all():
+    if masks.ndim != 3 or len(masks) != len(scores):
         raise Rejected("missing_mask")
-    if len(masks) == 1:
-        return masks[0], float(scores[0])
-    if len(masks) != 2 or depth_mm is None or depth_mm.shape != masks.shape[1:]:
-        raise Rejected("multiple_boxes")
-
-    small, large = np.argsort(masks.sum(axis=(1, 2)))
-    strip, body = masks[small], masks[large]
-    ratio = strip.sum() / body.sum()
-    if not 0.05 <= ratio <= 0.3 or (strip & body).sum() > 0.25 * strip.sum():
-        raise Rejected("multiple_boxes")
-
-    # Обе части должны занимать почти одну и ту же ширину.
-    top_cols, body_cols = strip.any(axis=0), body.any(axis=0)
-    x = np.flatnonzero(top_cols & body_cols)
-    if len(x) < max(32, 0.9 * (top_cols | body_cols).sum()):
-        raise Rejected("multiple_boxes")
-
-    # Сравниваем глубину по обе стороны нижней кромки верхней маски.
-    height = strip.shape[0]
-    y = height - 1 - strip[::-1].argmax(axis=0)[x]
-    valid = (y >= 3) & (y + 3 < height)
-    required = 0.9 * len(x)
-    x, y = x[valid], y[valid]
-    above = depth_mm[y - 3, x].astype(float)
-    below = depth_mm[y + 3, x].astype(float)
-    # Допускаем однопиксельный зазор после масштабирования масок YOLO.
-    joined = strip[y - 3, x] & body[y + 3, x] & (body[y + 1, x] | body[y + 2, x])
-    continuous = (above > 0) & (below > 0) & (np.abs(above - below) <= 15)
-    if np.count_nonzero(joined & continuous) < required:
-        raise Rejected("multiple_boxes")
-    merged = strip | body
-    seam = joined & continuous & body[y + 2, x] & (depth_mm[y + 1, x] > 0)
-    merged[y[seam] + 1, x[seam]] = True
-    return merged, float(scores[large])
+    merged = masks.any(axis=0)
+    if not merged.any():
+        raise Rejected("missing_mask")
+    return merged, float(scores.max())
 
 
 class Segmenter:
@@ -107,8 +105,11 @@ class Segmenter:
         self.model = None
         if not 0 < red_gain <= 2:
             raise ValueError("red_gain должен быть в диапазоне (0, 2]")
-        self.red_lut = np.minimum(np.arange(256) * red_gain, 255).astype(np.uint8)
+        self.red_gain = red_gain
+        self.gains = (red_gain, 1.65) if red_gain == G1_RED_GAIN else (red_gain,)
         self.scores = []
+        self.masks = None
+        self.decision = "rejected"
 
     def predict(self, bgr: np.ndarray,
                 depth_mm: np.ndarray | None = None) -> tuple[np.ndarray, float]:
@@ -127,14 +128,22 @@ class Segmenter:
             if self.model.names != {0: "box"}:
                 raise ValueError("Нужна модель с единственным классом box")
 
-        image = bgr.copy()
-        image[:, :, 2] = self.red_lut[bgr[:, :, 2]]
         self.scores = []
-        result = self.model.predict(
-            source=image, imgsz=640, rect=False, retina_masks=True,
-            conf=self.conf, device=self.device, verbose=False,
-        )[0]
-        if result.boxes is None or not len(result.boxes):
+        self.masks = None
+        self.decision = "rejected"
+        # Повторяем только пустую детекцию на исходном кадре с тем же порогом.
+        for gain in self.gains:
+            self.red_gain = gain
+            image = bgr.copy()
+            lut = np.minimum(np.arange(256) * gain, 255).astype(np.uint8)
+            image[:, :, 2] = lut[bgr[:, :, 2]]
+            result = self.model.predict(
+                source=image, imgsz=640, rect=False, retina_masks=True,
+                conf=self.conf, device=self.device, verbose=False,
+            )[0]
+            if result.boxes is not None and len(result.boxes):
+                break
+        else:
             raise Rejected("no_box")
         self.scores = result.boxes.conf.cpu().tolist()
         if result.masks is None:
@@ -142,4 +151,7 @@ class Segmenter:
         masks = result.masks.data.cpu().numpy() > 0.5
         if masks.shape[1:] != bgr.shape[:2]:
             raise Rejected("unaligned_mask")
-        return select_box(masks, np.asarray(self.scores), depth_mm)
+        self.masks = masks
+        mask, score = select_box(masks, np.asarray(self.scores), depth_mm)
+        self.decision = "single" if len(masks) == 1 else "merged"
+        return mask, score
