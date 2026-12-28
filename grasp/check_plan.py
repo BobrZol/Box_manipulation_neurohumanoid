@@ -7,8 +7,7 @@ import rclpy
 from scipy.spatial.transform import Rotation
 
 from .moveit import MoveIt
-from .robot import Dynamics, TIPS
-from .session import URDF
+from .robot import Dynamics, TIPS, URDF
 
 
 def main() -> None:
@@ -17,7 +16,7 @@ def main() -> None:
     Выход: None. Печатает количество проверенных положений.
     Описание функции: строит достижимые цели прямой кинематикой и проверяет путь MoveIt.
     """
-    model = Dynamics(URDF, {"tau_bias_nm": [0.] * 14})
+    model = Dynamics(URDF)
     start = np.zeros(29)
     start[15:] = [-.4, .3, 0, -.4, 0, 0, 0, -.4, -.3, 0, -.4, 0, 0, 0]
     end = start.copy()
