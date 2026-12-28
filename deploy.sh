@@ -11,6 +11,10 @@ source "$HOME/unitree_ros2/setup.sh"
 source "$HOME/ws_moveit2/install/local_setup.bash"
 ros2 pkg prefix moveit_ros_move_group
 git submodule update --init --recursive
+if [[ ! -e limits.local.yaml ]]; then
+    cp ros/box_bridge/limits.example.yaml limits.local.yaml
+    echo "Создан limits.local.yaml. Приводы отключены до проверки лимитов."
+fi
 if [[ ! -d build/rs256/pyrealsense2 ]]; then
     python3 -m pip install --target build/rs256 --no-deps pyrealsense2==2.56.5.9235
 fi
