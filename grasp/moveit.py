@@ -1,29 +1,39 @@
 """Планирование через штатный move_group из g1_moveit_desc_ftp."""
 
+from pathlib import Path
 from threading import Event
 
+import yaml
+
 import numpy as np
+import rclpy
 from geometry_msgs.msg import Pose
-from moveit_msgs.msg import CollisionObject, Constraints, JointConstraint, RobotState
-from moveit_msgs.srv import ApplyPlanningScene, GetMotionPlan, GetPositionIK, GetStateValidity
+from moveit_msgs.msg import CollisionObject, RobotState
+from moveit_msgs.srv import ApplyPlanningScene, GetPositionIK, GetStateValidity
 from shape_msgs.msg import SolidPrimitive
 from scipy.spatial.transform import Rotation
 from rclpy.node import Node
 
 from .controller import Stop
-from .robot import BODY, JOINTS, TIPS, Layout
+from .paired import ranked_paths, path_cost
+from .clearance import Clearance, POSITION_MM, route_around_edge
+from .robot import URDF, BODY, JOINTS, TIPS, Layout, Dynamics
 
 GROUPS = ("arm_l", "arm_r")
 
 
-def call(client, request, timeout: float = 0.08):
+class ServiceUnavailable(Stop):
+    """Потеря сервиса не определяет достижимость цели."""
+
+
+def call(client, request, timeout: float | None = 0.08):
     """
-    Вход: client (Client) — ROS 2 клиент, request (Request) — запрос, timeout (float) — секунды.
+    Вход: client (Client) — ROS 2 клиент, request (Request) — запрос, timeout (float | None) — секунды или ожидание без лимита.
     Выход: Response — ответ сервиса.
-    Описание функции: ограничивает ожидание при отдельном потоке ROS executor.
+    Описание функции: ждёт ответ без лимита при планировании, с ограничением при движении.
     """
     if not client.service_is_ready():
-        raise Stop(f"Нет сервиса {client.srv_name}")
+        raise ServiceUnavailable(f"Нет сервиса {client.srv_name}")
     done = Event()
     future = client.call_async(request)
 
@@ -36,9 +46,15 @@ def call(client, request, timeout: float = 0.08):
         done.set()
 
     future.add_done_callback(ready)
-    if not done.wait(timeout):
+    if timeout is None:
+        # Периодически проверяем доступность ROS, не прерывая долгий расчёт.
+        while not done.wait(.25):
+            if not rclpy.ok() or not client.service_is_ready():
+                future.cancel()
+                raise ServiceUnavailable(f"Потерян сервис {client.srv_name}")
+    elif not done.wait(timeout):
         future.cancel()
-        raise Stop(f"Таймаут {client.srv_name}")
+        raise ServiceUnavailable(f"Таймаут {client.srv_name} за {timeout:g} с")
     return future.result()
 
 
@@ -61,10 +77,25 @@ class MoveIt:
         Выход: None.
         Описание функции: подключает IK, планирование подхода и общую проверку коллизий.
         """
+        self.guard = None
+        self.layout = None
         self.ik = node.create_client(GetPositionIK, "/compute_ik")
         self.valid = node.create_client(GetStateValidity, "/check_state_validity")
-        self.plan = node.create_client(GetMotionPlan, "/plan_kinematic_path")
         self.scene = node.create_client(ApplyPlanningScene, "/apply_planning_scene")
+
+    def configure_guard(self, model: Dynamics) -> None:
+        """
+        Вход: model (Dynamics) — модель рук.
+        Выход: None.
+        Описание функции: рассчитывает запас по профилю используемого моста.
+        """
+        if self.guard is None:
+            profile = Path("limits.local.yaml")
+            tracking = 0.
+            if profile.is_file():
+                params = yaml.safe_load(profile.read_text())["box_arms"]["ros__parameters"]
+                tracking = float(params["tracking_rad"])
+            self.guard = Clearance(model, tracking)
 
     def obstacles(self, layout: Layout, contact: bool) -> None:
         """
@@ -72,6 +103,7 @@ class MoveIt:
         Выход: None.
         Описание функции: учитывает стол и корпус в выделенной сцене MoveIt.
         """
+        self.layout = layout
         request = ApplyPlanningScene.Request()
         request.scene.is_diff = True
         request.scene.robot_state.is_diff = True
@@ -84,7 +116,7 @@ class MoveIt:
         if contact:
             dims[1] -= 24.  # Зона контакта по 12 мм с каждой стороны.
         parts = [(layout.table_center, layout.table_size, layout.axes),
-                 (layout.center, dims, layout.axes)]
+                 (layout.obstacle_center, dims, layout.axes)]
         if layout.flaps is not None:
             parts.append((*layout.flaps, layout.axes))
         for center, size, axes in parts:
@@ -100,24 +132,25 @@ class MoveIt:
             ))
             obj.primitive_poses.append(pose)
         request.scene.world.collision_objects = [obj]
-        if not call(self.scene, request, 1.).success:
+        if not call(self.scene, request, 1. if contact else None).success:
             raise Stop("planning_scene")
 
-    def check(self, q: np.ndarray) -> None:
+    def check(self, q: np.ndarray, timeout: float | None = .08) -> None:
         """
-        Вход: q (ndarray) — полная поза в радианах.
+        Вход: q (ndarray) — полная поза в радианах, timeout (float | None) — секунды или ожидание без лимита.
         Выход: None. При коллизии возбуждается Stop.
         Описание функции: проверяет обе руки относительно общей planning scene.
         """
         if not np.isfinite(q).all():
             raise Stop("nonfinite_target")
-        response = call(self.valid, GetStateValidity.Request(robot_state=state(q)))
+        response = call(self.valid, GetStateValidity.Request(robot_state=state(q)), timeout)
         if not response.valid:
+            print("Коллизия", q[15:22].round(2), [(c.contact_body_1, c.contact_body_2) for c in response.contacts[:2]], flush=True)
             raise Stop("collision")
 
-    def solve(self, q: np.ndarray, goals: list) -> np.ndarray:
+    def solve(self, q: np.ndarray, goals: list, timeout: float | None = .08) -> np.ndarray:
         """
-        Вход: q (ndarray) — начальная поза, goals (list) — две пары XYZ и XYZW.
+        Вход: q (ndarray) — начальная поза, goals (list) — две пары XYZ и XYZW, timeout (float | None) — секунды или ожидание без лимита.
         Выход: ndarray — общая проверенная поза робота, рад.
         Описание функции: решает IK ладоней через KDL и проверяет итог для всего робота.
         """
@@ -134,54 +167,65 @@ class MoveIt:
             pose.position.x, pose.position.y, pose.position.z = position.tolist()
             orientation = pose.orientation
             orientation.x, orientation.y, orientation.z, orientation.w = quat.tolist()
-            answer = call(self.ik, request)
+            answer = call(self.ik, request, timeout)
             if answer.error_code.val != 1:
                 raise Stop(f"IK {TIPS[i]}: {answer.error_code.val}")
             js = answer.solution.joint_state
             result = dict(zip(js.name, js.position))
             for j in range(i * 7, i * 7 + 7):
                 target[15 + j] = result[JOINTS[j]]
-        self.check(target)
+        self.check(target, timeout)
         return target
 
-    def approach(self, q: np.ndarray, goals: list) -> list[np.ndarray]:
+    def approach(self, q: np.ndarray, goals: list,
+                 model: Dynamics | None = None) -> list[np.ndarray]:
         """
-        Вход: q (ndarray) — измеренная поза, goals (list) — цели перед коробкой.
-        Выход: list[ndarray] — проверенные точки подвода в порядке SDK.
-        Описание функции: планирует по одной группе SRDF с учётом предыдущей руки.
+        Вход: q (ndarray) — начальная поза, goals (list) — две цели XYZ и XYZW,
+        model (Dynamics | None) — модель G1 для поиска допустимых поз.
+        Выход: list[ndarray] — проверенная траектория обоих плеч и кистей.
+        Описание функции: перебирает пары решений по стоимости до первого свободного пути.
         """
-        target = self.solve(q, goals)
-        path = [q.copy()]
-        for i, group in enumerate(GROUPS):
-            request = GetMotionPlan.Request()
-            plan = request.motion_plan_request
-            plan.start_state = state(path[-1])
-            plan.group_name = group
-            plan.allowed_planning_time = 3.
-            plan.num_planning_attempts = 3
-            plan.max_velocity_scaling_factor = 0.1
-            plan.max_acceleration_scaling_factor = 0.1
-            constraints = Constraints()
-            for j in range(7 * i, 7 * i + 7):
-                constraints.joint_constraints.append(JointConstraint(
-                    joint_name=JOINTS[j], position=float(target[15 + j]),
-                    tolerance_above=0.001, tolerance_below=0.001, weight=1.,
-                ))
-            plan.goal_constraints = [constraints]
-            result = call(self.plan, request, 5.).motion_plan_response
-            trajectory = result.trajectory.joint_trajectory
-            if (result.error_code.val != 1 or not trajectory.points
-                    or set(trajectory.joint_names) != set(JOINTS[7*i:7*i+7])):
-                raise Stop("approach_plan")
-            indices = [15 + JOINTS.index(name) for name in trajectory.joint_names]
-            for point in trajectory.points:
-                end = path[-1].copy()
-                end[indices] = point.positions
-                start = path[-1]
-                steps = max(1, int(np.ceil(np.max(np.abs(end - start)) / 0.015)))
-                for waypoint in np.linspace(start, end, steps + 1)[1:]:
-                    self.check(waypoint)
-                    path.append(waypoint)
-        if np.max(np.abs(target - path[-1])) > 0.005:
-            raise Stop("incomplete_path")
-        return path
+        if model is None:
+            model = Dynamics(URDF)
+        profile = Path("limits.local.yaml")
+        limits = model.model.effortLimit[model.iv[15:]]
+        if profile.is_file():
+            params = yaml.safe_load(profile.read_text())["box_arms"]["ros__parameters"]
+            limits = np.minimum(limits, np.tile(params["torque_limit_nm"], 2))
+        if self.layout is not None and self.guard is None:
+            self.configure_guard(model)
+        candidates = ranked_paths(model, q, goals, limits)
+        for rank, (cost, peak, height, path) in enumerate(candidates, 1):
+            try:
+                # Сначала конечная поза и редкая сетка, затем все оставшиеся точки.
+                self.check(path[-1], timeout=None)
+                if self.layout is not None:
+                    path = route_around_edge(path, model, self.layout, self.guard)
+                    if not path:
+                        continue
+                    _, peak, height = path_cost(path, model, limits)
+                    if peak >= 1.:
+                        continue
+                    gaps = np.array([self.guard.gap(model, self.layout, x) for x in path])
+                    gap = float(gaps.min())
+                    if not np.all(gaps >= self.guard.margins(len(path))):
+                        continue
+                for waypoint in path[1:-1:16]:
+                    self.check(waypoint, timeout=None)
+                for i in range(2, len(path)-1):
+                    if (i-1) % 16:
+                        self.check(path[i], timeout=None)
+            except ServiceUnavailable:
+                raise
+            except Stop as exc:
+                if str(exc) != "collision":
+                    raise
+                continue
+            self.path_metrics = dict(rank=rank, variants=len(candidates),
+                                     gravity_fraction=peak, height_delta_mm=height)
+            if self.layout is not None:
+                self.path_metrics["clearance_mm"] = gap
+            print(f"Парный IK {rank}/{len(candidates)}, пик компенсации {peak:.0%}, "
+                  f"перепад высот до {height:.1f} мм", flush=True)
+            return path
+        raise Stop("collision" if candidates else "нет допустимого парного пути")

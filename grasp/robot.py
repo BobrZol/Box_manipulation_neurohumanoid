@@ -92,57 +92,104 @@ class Layout:
         # Оцениваем корпус по нижней части, исключая верхние клапаны.
         h = scene.xyz @ self.up - scene.level
         band = scene.mask & (h > 10) & (h < args.height + 45)
-        if band.sum() < 200:
-            raise Stop("no_body")
-        if band[0].any() or band[-1].any():
-            raise Stop("vertical_crop")
-        if np.percentile(h[scene.face], 98) < args.height + 45:
-            raise Stop("no_flap_clearance")
-        # У края RealSense часто отсутствует глубина даже внутри цветной маски.
-        rows = np.flatnonzero(band.any(axis=1))
-        silhouette = scene.mask[rows]
-        left, right = silhouette[:, :3].any(), silhouette[:, -3:].any()
-        if left and right:
-            raise Stop("both_sides_missing")
+        # Для разведения достаточно границы перед занятой областью.
+        # Размеры нужны только для прохода вдоль боковых стенок.
         points = scene.xyz[band] @ self.axes
+        if len(points) < 200:
+            points = scene.xyz[scene.face] @ self.axes
         lo, hi = np.percentile(points, [1, 99], axis=0)
-        if left or right:
-            if not args.width or args.width < hi[1] - lo[1]:
-                raise Stop("supply_actual_width_mm")
+        silhouette = scene.mask[band.any(axis=1)]
+        left, right = silhouette[:, :3].any(), silhouette[:, -3:].any()
+        cropped = left or right
+        visible = hi[1] - lo[1]
+        self.width = None
+        self.contact_issue = None
+        if band.sum() < 200 or band[0].any() or band[-1].any():
+            self.contact_issue = "не видна полоса захвата"
+        elif cropped and (left and right or not args.width or args.width < visible):
+            self.contact_issue = "боковая граница вне кадра"
+        elif not cropped and args.width and abs(args.width - visible) > 20:
+            self.contact_issue = "заданная ширина расходится с измерением"
+        elif not 80 <= (args.width or visible) <= args.span - 60:
+            self.contact_issue = "размер корпуса вне диапазона захвата"
+        else:
+            self.width = float(args.width or visible)
             if left:
-                hi[1] = lo[1] + args.width
-            else:
-                lo[1] = hi[1] - args.width
-        elif args.width and abs(args.width - (hi[1]-lo[1])) > 20:
-            raise Stop("width_mismatch")
-        self.width = args.width or float(hi[1] - lo[1])
-        if self.width < 80 or self.width + 60 > args.span:
-            raise Stop("invalid_span")
-        # Глубина нужна для положения контакта, когда задняя стенка не видна.
-        depth = args.depth
-        if hi[0] - lo[0] > depth + 25:
-            raise Stop("depth_mismatch")
-        self.center = self.axes @ np.array([lo[0] + depth/2, (lo[1]+hi[1])/2,
-                                            scene.level + args.height])
+                hi[1] = lo[1] + self.width
+            elif right:
+                lo[1] = hi[1] - self.width
+
+        if self.width is None:
+            # Ось разведения проходит через проекцию таза, не через центр обрезка.
+            lateral = 0.
+            body = scene.xyz[scene.face] @ self.axes
+            lo[0] = min(lo[0], np.percentile(body[:, 0], 1))
+        else:
+            lateral = (lo[1] + hi[1]) / 2
+        front = self.axes @ np.array([lo[0], lateral, scene.level + args.height])
+        if np.percentile(h[scene.face], 3) > args.height:
+            self.contact_issue = self.contact_issue or "стенка не видна на высоте захвата"
+        if np.percentile(h[scene.face], 98) < args.height + 45:
+            self.contact_issue = self.contact_issue or "не виден зазор до клапанов"
+        if args.depth is not None and hi[0] - lo[0] > args.depth + 25:
+            self.contact_issue = self.contact_issue or "заданная глубина меньше видимой"
         self.height = args.height
-        self.size = np.array([depth, self.width, 2 * args.height])
+        self.front_center = front
+        self.set_spread(70., args.height)
+        self.depth = None if self.contact_issue else args.depth
+        # При неизвестной глубине закрываем для MoveIt всю зону позади грани
+        # в пределах рабочего пространства. Это не оценка размера коробки.
+        extent = self.depth if self.depth is not None else 1000.
+        self.obstacle_center = front + self.axes[:, 0] * (extent / 2)
+        self.center = self.obstacle_center if self.depth is not None else None
+        if self.width is not None:
+            self.size = np.array([extent, self.width, 2 * args.height])
+        else:
+            # Перекрываем всю рабочую ширину и высоту рук за передней гранью.
+            self.size = np.array([extent, 3000., 2000.])
+            self.obstacle_center = front + self.axes @ [extent / 2, 0., 1000. - args.height]
         table = scene.xyz[scene.table] @ self.axes
         lower, upper = np.percentile(table, [1, 99], axis=0)
-        base = self.center @ self.axes
+        base = self.obstacle_center @ self.axes
         lower[:2] = np.minimum(lower[:2], base[:2]-self.size[:2]/2) - 30
         upper[:2] = np.maximum(upper[:2], base[:2]+self.size[:2]/2) + 30
         # Наблюдаемая верхняя часть, включая выступающие клапаны.
-        upper_mask = scene.mask & (h > args.height + 45)
+        visible = scene.mask if scene.obstacle_mask is None else scene.obstacle_mask
+        upper_mask = visible & (h > args.height + 45)
         self.flaps = None
         if upper_mask.sum() > 100:
             top = scene.xyz[upper_mask] @ self.axes
             a, b = np.percentile(top, [1, 99], axis=0)
             a[2] = scene.level + args.height + 45
             self.flaps = (self.axes @ ((a+b)/2), np.maximum(b-a, 5.) + 8.)
-        self.table_center = self.axes @ np.r_[(lower[:2]+upper[:2])/2, scene.level-25]
-        self.table_size = np.r_[upper[:2]-lower[:2], 60.]
+        # Боковые края могут быть вне кадра. Закрываем всю ширину досягаемости
+        # и полосу 55 мм под столешницей. Верхний запас 25 мм, передний — 30 мм.
+        self.table_center = self.axes @ np.array([
+            (lower[0] + upper[0]) / 2, 0., scene.level - 15.,
+        ])
+        self.table_size = np.array([upper[0] - lower[0], 3000., 80.])
         # +X palm_ee вдоль пальцев, +Y у левой и -Y у правой направлены наружу.
         self.quat = Rotation.from_matrix(self.axes).as_quat()
+
+    def set_spread(self, offset: float, height: float) -> None:
+        """
+        Вход: offset (float) — отступ от стенки, height (float) — высота ладоней, мм.
+        Выход: None.
+        Описание функции: меняет только позу разведения, сохраняя препятствия и точку хвата.
+        """
+        self.offset = offset
+        self.spread_height = height
+        self.spread_center = (self.front_center - offset * self.axes[:, 0]
+                              + (height - self.height) * self.up)
+
+    def spread_targets(self, gaps: np.ndarray) -> list:
+        """
+        Вход: gaps (ndarray) — расстояния ладоней от оси в мм.
+        Выход: list — цели обеих ладоней перед передней гранью.
+        Описание функции: задаёт позу разведения без оценки глубины коробки.
+        """
+        return [((self.spread_center - n*gap)/1000, self.quat)
+                for n, gap in zip(self.inward, gaps)]
 
     def targets(self, gaps: np.ndarray, lift: float, retreat: float = 0.) -> list:
         """
@@ -150,5 +197,7 @@ class Layout:
         Выход: list — позиции в метрах и кватернионы XYZW.
         Описание функции: формирует симметричные цели вдоль стола с независимым ходом.
         """
+        if self.center is None:
+            raise Stop("unknown_contact_depth")
         center = self.center + lift*self.up - retreat*self.axes[:, 0]
         return [((center-n*gap)/1000, self.quat) for n, gap in zip(self.inward, gaps)]

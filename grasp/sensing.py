@@ -47,19 +47,28 @@ def plane(points: np.ndarray, up: np.ndarray, vertical: bool) -> tuple:
     n = normals[ok]
     d = (n * a[ok]).sum(axis=1)
     good = abs(p @ n.T - d) < 6
-    support = p[good[:, good.sum(axis=0).argmax()]]
-    if len(support) < max(150, 0.12 * len(p)):
-        raise Stop("weak_plane")
-    center = support.mean(axis=0)
-    _, values, axes = np.linalg.svd(support-center, full_matrices=False)
-    n = axes[-1]
-    if values[1] < 12 * np.sqrt(len(support)):
-        raise Stop("narrow_plane")
-    if n @ up < 0:
-        n = -n
-    if (vertical and abs(n @ up) > .18) or (not vertical and n @ up < .965):
-        raise Stop("bad_normal")
-    return n, float(n @ center)
+    counts = good.sum(axis=0)
+    minimum = max(150, .12 * len(p), .90 * counts.max())
+    reason = "weak_plane"
+    # После SVD наклон может выйти за допуск. Проверяем близкие по поддержке варианты.
+    for index in np.argsort(-counts, kind="stable"):
+        if counts[index] < minimum:
+            break
+        support = p[good[:, index]]
+        center = support.mean(axis=0)
+        _, values, axes = np.linalg.svd(support - center, full_matrices=False)
+        if values[1] < 12 * np.sqrt(len(support)):
+            reason = "narrow_plane"
+            continue
+        normal = axes[-1]
+        if normal @ up < 0:
+            normal = -normal
+        cosine = float(normal @ up)
+        if (vertical and cosine > .18) or (not vertical and cosine < .965):
+            reason = "bad_normal"
+            continue
+        return normal, float(normal @ center)
+    raise Stop(reason)
 
 
 def basis(up: np.ndarray, wall: np.ndarray) -> tuple:
@@ -89,6 +98,17 @@ class Scene:
     side: np.ndarray
     wall: np.ndarray
     score: float
+    obstacle_mask: np.ndarray | None = None
+
+    @property
+    def wall_low_mm(self) -> float:
+        """
+        Вход: self (Scene) — точки видимой стенки и плоскость опоры.
+        Выход: float — нижний третий процентиль высоты точек в мм.
+        Описание функции: оценивает видимость нижней части без вывода о контакте.
+        """
+        heights = self.xyz[self.face] @ self.up - self.level
+        return float(np.percentile(heights, 3))
 
     def report(self) -> dict:
         """
@@ -98,7 +118,7 @@ class Scene:
         """
         return dict(time_s=self.frame.time_s, confidence=self.score,
                     table_n=self.up.tolist(), table_d_mm=self.level,
-                    wall_n=self.wall.tolist(),
+                    wall_n=self.wall.tolist(), wall_low_mm=self.wall_low_mm,
                     wall_d_mm=float(np.median(self.xyz[self.face] @ self.wall)),
                     front=self.front.tolist(), side=self.side.tolist(),
                     camera_mm=self.pose[1].tolist(), camera_R=self.pose[0].tolist(),
@@ -125,8 +145,8 @@ def observe(frame: Frame, pose: tuple, mask: np.ndarray, score: float) -> Scene:
     inside = valid & inner & (height > 8)
     wall, d = plane(xyz[inside], up, True)
     face = inside & (abs(xyz @ wall - d) < 7)
-    if face.sum() < 250 or np.percentile(height[face], 3) > 45:
-        raise Stop("wall_not_on_table")
+    if face.sum() < 250:
+        raise Stop("few_wall_points")
     if wall @ pose[1] < d:
         wall = -wall
     front, side = basis(up, wall)

@@ -10,6 +10,7 @@ from time import sleep
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 
+from .controller import Stop
 from .display import serve
 from .ros_io import ArmsAPI
 from .session import Session
@@ -26,8 +27,8 @@ def options():
     mode.add_argument("--vision", action="store_true")
     mode.add_argument("--execute", action="store_true")
     mode.add_argument("--plan", action="store_true")
+    parser.add_argument("--guided", action="store_true", help="Поэтапный сеанс из launch.sh")
     parser.add_argument("--once", action="store_true")
-    parser.add_argument("--button", type=int, help="Индекс кнопки /joy вместо внешнего /box/deadman")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--width", type=float, help="Фактическая ширина при обрезанном крае, мм")
@@ -42,21 +43,21 @@ def options():
     }
     for name, (default, _, _) in bounds.items():
         parser.add_argument("--"+name, type=int, default=default)
-    parser.add_argument("--conf", type=float, default=.35)
+    parser.add_argument("--conf", type=float, default=0.50)
     args = parser.parse_args()
     args.vision = not (args.plan or args.execute)
     for name, (_, low, high) in bounds.items():
         if not low <= getattr(args, name) <= high:
             parser.error(f"--{name} вне диапазона {low}…{high}")
-    if not args.vision and (args.depth is None or not 100 <= args.depth <= 650):
+    if args.guided and (not sys.stdin.isatty() or args.vision):
+        parser.error("Для диалога нужен терминал в режиме plan или execute")
+    if args.depth is not None and not 100 <= args.depth <= 650:
         parser.error("Укажите --depth в мм (100…650)")
     if args.width is not None and not 80 <= args.width < args.span:
         parser.error("Проверьте --width и --span")
     if not (0 < args.conf <= 1 and 2*args.epsilon < args.probe <= args.lift and
             args.k*args.tau < args.signal < args.cap and 1024 <= args.port <= 65535):
         parser.error("Несогласованные параметры")
-    if args.button is not None and (not args.execute or args.button < 0):
-        parser.error("--button разрешён только с --execute и должен быть неотрицательным")
     if args.execute and (not sys.stdin.isatty() or args.once):
         parser.error("Для движения нужен интерактивный терминал без --once")
     return args
@@ -89,10 +90,12 @@ def main():
             sleep(.08)
         if session:
             session.event(fault=str(exc) or type(exc).__name__)
+        if isinstance(exc, Stop):
+            raise SystemExit(f"Сеанс остановлен — {exc}") from None
         raise
     finally:
         if session and session.bridge:
-            session.bridge.finish(session.active)
+            session.bridge.finish(session.active, session.phase)
         if session:
             session.log.close()
         executor.shutdown()

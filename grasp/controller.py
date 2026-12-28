@@ -8,6 +8,8 @@ class Stop(RuntimeError):
 
 
 class Skin:
+    MIN_SAMPLES = 20
+
     def __init__(self, samples: np.ndarray, tau: float, k: int):
         """
         Вход: samples (ndarray) — свободные кисти N×2×1062, tau (float) — порог,
@@ -15,7 +17,7 @@ class Skin:
         Выход: None.
         Описание функции: оценивает фон каждой ячейки и шум суммы при запуске.
         """
-        if samples.shape[1:] != (2, 1062) or len(samples) < 20:
+        if samples.shape[1:] != (2, 1062) or len(samples) < self.MIN_SAMPLES:
             raise Stop("short_baseline")
         self.zero = np.median(samples, axis=0)
         self.tau, self.k = tau, k

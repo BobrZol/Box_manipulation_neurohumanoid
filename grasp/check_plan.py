@@ -35,7 +35,7 @@ def main() -> None:
     thread = Thread(target=executor.spin)
     thread.start()
     try:
-        for client in (planner.plan, planner.valid, planner.ik, planner.scene):
+        for client in (planner.valid, planner.ik, planner.scene):
             if not client.wait_for_service(timeout_sec=60):
                 raise RuntimeError(client.srv_name)
         planner.check(start)
