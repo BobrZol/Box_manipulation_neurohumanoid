@@ -1,168 +1,192 @@
-"""Измерение подъёма относительно стола и контакта по ладоням RH56DFTP."""
+"""Две плоскости в pelvis и контроль подъёма по RGB-D."""
 
-from collections import deque
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
-from supportframe.estimate import History, estimate, render
-from supportframe.geometry import Box, Rejected, camera_rays
-from supportframe.records import Frame, Segmenter
-
+from supportframe.records import Frame
 from .controller import Stop
 
 
-class LiftTracker:
-    def __init__(self, detector: Segmenter | None, on_mask=None):
+def cloud(frame: Frame, pose: tuple) -> np.ndarray:
+    """
+    Вход: frame (Frame) — RGB-D, pose (tuple) — R и t камеры в мм.
+    Выход: ndarray — H×W×3 в pelvis, пропуски обозначены NaN.
+    Описание функции: восстанавливает точки с использованием CameraInfo.
+    """
+    frame.validate()
+    z = frame.depth_mm
+    y, x = np.indices(z.shape, dtype=np.float32)
+    k = frame.k
+    xyz = np.stack(((x-k[0, 2])*z/k[0, 0], (y-k[1, 2])*z/k[1, 1], z), axis=2)
+    xyz[~((z > 120) & (z < 2000))] = np.nan
+    r, t = pose
+    return xyz @ r.T + t
+
+
+def plane(points: np.ndarray, up: np.ndarray, vertical: bool) -> tuple:
+    """
+    Вход: points (ndarray) — N×3 мм, up (ndarray) — ориентир вверх,
+    vertical (bool) — искать стенку вместо стола.
+    Выход: tuple — единичная нормаль и смещение d для n·p=d.
+    Описание функции: RANSAC с ограничением наклона и уточнением по SVD.
+    """
+    if len(points) < 250:
+        raise Stop("few_depth_points")
+    rng = np.random.default_rng(42)
+    p = points[rng.choice(len(points), min(3000, len(points)), replace=False)]
+    a, b, c = p[rng.integers(len(p), size=(3, 320))]
+    normals = np.cross(b-a, c-a)
+    lengths = np.linalg.norm(normals, axis=1)
+    normals /= np.maximum(lengths[:, None], 1e-9)
+    dot = abs(normals @ up)
+    ok = (lengths > 100) & ((dot < 0.17) if vertical else (dot > 0.965))
+    if not ok.any():
+        raise Stop("no_wall" if vertical else "no_table")
+    n = normals[ok]
+    d = (n * a[ok]).sum(axis=1)
+    good = abs(p @ n.T - d) < 6
+    support = p[good[:, good.sum(axis=0).argmax()]]
+    if len(support) < max(150, 0.12 * len(p)):
+        raise Stop("weak_plane")
+    center = support.mean(axis=0)
+    _, values, axes = np.linalg.svd(support-center, full_matrices=False)
+    n = axes[-1]
+    if values[1] < 12 * np.sqrt(len(support)):
+        raise Stop("narrow_plane")
+    if n @ up < 0:
+        n = -n
+    if (vertical and abs(n @ up) > .18) or (not vertical and n @ up < .965):
+        raise Stop("bad_normal")
+    return n, float(n @ center)
+
+
+def basis(up: np.ndarray, wall: np.ndarray) -> tuple:
+    """
+    Вход: up, wall (ndarray) — нормали стола и произвольной вертикальной грани.
+    Выход: tuple — передняя и боковая нормали в pelvis.
+    Описание функции: выбирает направление против оси +X робота.
+    """
+    x = np.cross(up, wall)
+    x /= np.linalg.norm(x)
+    y = np.cross(up, x)
+    front = min((x, -x, y, -y), key=lambda n: n[0])
+    return front, np.cross(up, front)
+
+
+@dataclass
+class Scene:
+    frame: Frame
+    pose: tuple
+    xyz: np.ndarray
+    mask: np.ndarray
+    table: np.ndarray
+    face: np.ndarray
+    up: np.ndarray
+    level: float
+    front: np.ndarray
+    side: np.ndarray
+    wall: np.ndarray
+    score: float
+
+    def report(self) -> dict:
         """
-        Вход: detector (Segmenter | None) — сегментатор или режим готовых масок.
-        on_mask (Callable | None) — передача исходной маски в журнал.
+        Вход: self (Scene) — результат зрения.
+        Выход: dict — параметры плоскостей и направления в pelvis.
+        Описание функции: сохраняет наблюдения даже при неполной видимости.
+        """
+        return dict(time_s=self.frame.time_s, confidence=self.score,
+                    table_n=self.up.tolist(), table_d_mm=self.level,
+                    wall_n=self.wall.tolist(),
+                    wall_d_mm=float(np.median(self.xyz[self.face] @ self.wall)),
+                    front=self.front.tolist(), side=self.side.tolist(),
+                    camera_mm=self.pose[1].tolist(), camera_R=self.pose[0].tolist(),
+                    table_points=int(self.table.sum()), wall_points=int(self.face.sum()))
+
+
+def observe(frame: Frame, pose: tuple, mask: np.ndarray, score: float) -> Scene:
+    """
+    Вход: frame (Frame), pose (tuple) — кадр и поза, mask (ndarray) и score (float) — YOLO.
+    Выход: Scene — опора, стенка и оси.
+    Описание функции: исключает края маски и отбрасывает пол далеко под коробкой.
+    """
+    xyz = cloud(frame, pose)
+    valid = np.isfinite(xyz[:, :, 2])
+    inner = cv2.erode(mask.astype('uint8'), np.ones((5, 5), 'uint8')) > 0
+    outside = cv2.dilate(mask.astype('uint8'), np.ones((15, 15), 'uint8')) == 0
+    if (inner & valid).sum() < 250:
+        raise Stop("no_box_depth")
+    low = np.percentile(xyz[inner & valid, 2], 3)
+    region = valid & outside & (abs(xyz[:, :, 2] - low) < 100)
+    up, level = plane(xyz[region], np.array([0., 0., 1.]), False)
+    height = xyz @ up - level
+    table = outside & (abs(height) < 7)
+    inside = valid & inner & (height > 8)
+    wall, d = plane(xyz[inside], up, True)
+    face = inside & (abs(xyz @ wall - d) < 7)
+    if face.sum() < 250 or np.percentile(height[face], 3) > 45:
+        raise Stop("wall_not_on_table")
+    if wall @ pose[1] < d:
+        wall = -wall
+    front, side = basis(up, wall)
+    return Scene(frame, pose, xyz, mask, table, face, up, level, front, side, wall, score)
+
+
+class Tracker:
+    def __init__(self, scene: Scene, frame: Frame, pose: tuple):
+        """
+        Вход: scene (Scene) — найденная стенка, frame (Frame) и pose (tuple) — начало пробы.
         Выход: None.
-        Описание функции: создаёт трекер для неподвижной камеры над столом.
+        Описание функции: выбирает текстуру внутри грани и фиксирует начальные высоты.
         """
-        self.detector = detector
-        self.on_mask = on_mask
-        self.box = None
-        self.history = History()
+        self.scene = scene
+        self.gray = cv2.cvtColor(frame.bgr, cv2.COLOR_BGR2GRAY)
+        xyz = cloud(frame, pose)
+        d = np.median(scene.xyz[scene.face] @ scene.wall)
+        region = scene.face & (abs(xyz @ scene.wall - d) < 10)
+        corners = cv2.goodFeaturesToTrack(self.gray, 120, .01, 6, mask=region.astype('uint8'))
+        if corners is None or len(corners) < 8:
+            raise Stop("few_wall_features")
+        self.xy = corners.reshape(-1, 2)
+        self.base = self.heights(xyz, self.xy)
+        self.stamp = frame.time_s
 
-    def points(self, frame: Frame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def heights(self, xyz: np.ndarray, xy: np.ndarray) -> np.ndarray:
         """
-        Вход: frame (Frame) — кадр совмещённой глубины и BGR.
-        Выход: tuple[ndarray, ndarray, ndarray] — лучи, точки и маска.
-        Описание функции: использует готовую маску или YOLOE.
+        Вход: xyz (ndarray) — облако, xy (ndarray) — пиксели.
+        Выход: ndarray — высоты точек над текущей плоскостью в мм.
+        Описание функции: повторно оценивает опору на видимых участках стола.
         """
-        frame.validate()
-        mask = frame.mask
-        confidence = None
-        if mask is None:
-            if self.detector is None:
-                raise Stop("missing_detector")
-            mask, confidence = self.detector.predict(frame.bgr, frame.depth_mm)
-        mask = mask.astype(bool)
-        if self.on_mask is not None:
-            self.on_mask(frame, mask, confidence)
-        if mask[[0, -1]].any() or mask[:, [0, -1]].any():
-            raise Rejected("truncated_box")
-        rays = camera_rays(mask.shape, frame.k)
-        depth = np.where(np.isfinite(frame.depth_mm) & (frame.depth_mm > 0),
-                         frame.depth_mm, 0)
-        return rays, rays * depth[..., None], mask
+        s = self.scene
+        roi = s.table & (abs(xyz @ s.up - s.level) < 18)
+        up, level = plane(xyz[roi], s.up, False)
+        if up @ s.up < .999 or abs(level - s.level) > 12:
+            raise Stop("table_moved")
+        x, y = np.rint(xy).astype(int).T
+        return xyz[y, x] @ up - level
 
-    def acquire(self, frame: Frame) -> Box:
+    def track(self, frame: Frame, pose: tuple) -> float:
         """
-        Вход: frame (Frame) — исходный кадр до движения рук.
-        Выход: Box — корпус с опорой на стол.
-        Описание функции: фиксирует размеры, положение и видимую горизонтальную грань.
+        Вход: frame (Frame) и pose (tuple) — следующий кадр и положение камеры.
+        Выход: float — медиана парных смещений в мм.
+        Описание функции: проверяет прямой и обратный Lucas–Kanade и разброс глубины.
         """
-        rays, xyz, mask = self.points(frame)
-        box, info = estimate(rays, xyz, mask, frame.time_s, self.history)
-        if not info["yaw_observable"]:
-            raise Stop("ambiguous_grasp_axis")
-        self.box = box
-        self.k = frame.k.copy()
-        self.shape = mask.shape
-        self.coverage = int(mask.sum())
-        self.level, self.count = self.face_level(xyz, mask)
-        self.table = cv2.dilate(mask.astype(np.uint8), np.ones((71, 71), np.uint8))
-        self.table = (self.table > 0) & ~mask & (xyz[..., 2] > 0)
-        local = box.local(xyz[self.table])
-        self.table[self.table.copy()] = np.abs(local[:, 2] + box.size[2] / 2) < 5
-        if self.table.sum() < 250:
-            raise Stop("missing_table_reference")
-        return box
-
-    def face_level(self, xyz: np.ndarray, mask: np.ndarray) -> tuple[float, int]:
-        """
-        Вход: xyz, mask (ndarray) — облако и маска.
-        Выход: tuple[float, int] — уровень видимой грани и число согласованных точек.
-        Описание функции: ищет крышку или дно в центральной зоне вдали от рук.
-        """
-        box = self.box
-        points = box.local(xyz[mask & (xyz[..., 2] > 0)])
-        central = np.all(np.abs(points[:, :2]) < 0.37 * box.size[:2], axis=1)
-        z = points[central, 2]
-        if len(z) < 100:
-            raise Stop("hidden_horizontal_face")
-        level = np.median(z)
-        inliers = np.abs(z - level) < 4
-        if inliers.mean() < 0.65 or np.any(
-                np.ptp(points[central][inliers, :2], axis=0) < 0.16 * box.size[:2]):
-            raise Stop("unreliable_horizontal_face")
-        return float(np.median(z[inliers])), int(inliers.sum())
-
-    def track(self, frame: Frame) -> float:
-        """
-        Вход: frame (Frame) — кадр захвата после фиксации размеров.
-        Выход: float — смещение корпуса по нормали к столу, мм.
-        Описание функции: переносит весь корпус без повторной привязки его дна к столу.
-        """
-        rays, xyz, mask = self.points(frame)
-        if mask.shape != self.shape or not np.allclose(frame.k, self.k):
-            raise Stop("camera_changed")
-        box = self.box
-        level, count = self.face_level(xyz, mask)
-        if count < 0.45 * self.count or not 0.5 < mask.sum() / self.coverage < 1.6:
-            raise Stop("occlusion")
-        table = self.table & ~mask & (xyz[..., 2] > 0)
-        residual = box.local(xyz[table])[:, 2] + box.size[2] / 2
-        if (np.abs(residual) < 5).sum() < self.table.sum() * 0.4:
-            raise Stop("camera_or_table_moved")
-        dz = level - self.level
-        moved = Box(box.center + box.axes[:, 2] * dz, box.axes, box.size, box.opened)
-        grid = np.s_[::4, ::4]
-        expected, _ = render(moved, rays[grid])
-        measured = xyz[grid][..., 2]
-        visible = (expected > 0) & mask[grid] & (measured > 0)
-        matched = visible & (np.abs(measured - expected) < 12)
-        if matched.sum() < 0.55 * max(1, (expected > 0).sum()):
-            raise Stop("lost_box")
-        return dz
-
-
-class Tactile:
-    def __init__(self, baseline: np.ndarray, threshold: float, peak: float,
-                 gains: list[float], min_cells: int):
-        """
-        Вход: baseline (ndarray) — серия без контакта, threshold и peak (float) —
-        порог и предел ячейки, gains (list[float]) — Н на отсчёт, min_cells (int) — площадь.
-        Выход: None.
-        Описание функции: оценивает нули 224 каналов до подведения рук.
-        """
-        if baseline.shape[1:] != (2, 8, 14) or len(baseline) < 20:
-            raise Stop("invalid_baseline")
-        self.zero = np.median(baseline, axis=0)
-        if np.max(np.abs(baseline - self.zero)) >= threshold:
-            raise Stop("unstable_zero")
-        self.threshold = threshold
-        self.peak = peak
-        self.gains = np.asarray(gains)
-        self.min_cells = min_cells
-        self.tracks = [deque(), deque()]
-
-    def read(self, pair: np.ndarray, t: float) -> list[tuple[bool, float, float]]:
-        """
-        Вход: pair (ndarray) — два поля 8×14, t (float) — время в секундах.
-        Выход: list[tuple[bool, float, float]] — касание, прижим в Н и дрейф центра.
-        Описание функции: удаляет фон и контролирует локальные пики независимо от суммы.
-        """
-        values = pair.astype(float) - self.zero
-        if (not np.isfinite(values).all() or values.max() >= self.peak
-                or np.any(pair == 65535)):
-            raise Stop("tactile_peak")
-        result = []
-        for side, pad in enumerate(values):
-            active = pad >= self.threshold
-            field = np.where(active, pad, 0.)
-            total = field.sum()
-            track = self.tracks[side]
-            shift = 0.
-            if active.sum() >= self.min_cells:
-                center = np.sum(np.indices(field.shape) * field, axis=(1, 2)) / total
-                while track and t - track[0][0] > 0.15:
-                    track.popleft()
-                track.append((t, center))
-                shift = float(np.linalg.norm(center - track[0][1]))
-            else:
-                track.clear()
-            result.append((bool(track), float(total * self.gains[side]), shift))
-        return result
+        if not 0 < frame.time_s - self.stamp < .4:
+            raise Stop("tracking_gap")
+        gray = cv2.cvtColor(frame.bgr, cv2.COLOR_BGR2GRAY)
+        opts = dict(winSize=(21, 21), maxLevel=3)
+        xy, ok, _ = cv2.calcOpticalFlowPyrLK(self.gray, gray, self.xy, None, **opts)
+        back, rev, _ = cv2.calcOpticalFlowPyrLK(gray, self.gray, xy, None, **opts)
+        valid = (ok.ravel() == 1) & (rev.ravel() == 1)
+        valid &= np.linalg.norm(back - self.xy, axis=1) < 1.
+        valid &= ((xy >= 1) & (xy < np.array(gray.shape[::-1])-1)).all(axis=1)
+        if valid.sum() < 8:
+            raise Stop("lost_features")
+        self.xy, self.base = xy[valid], self.base[valid]
+        self.gray, self.stamp = gray, frame.time_s
+        delta = self.heights(cloud(frame, pose), self.xy) - self.base
+        delta = delta[np.isfinite(delta)]
+        if len(delta) < 8 or np.median(abs(delta - np.median(delta))) > 4:
+            raise Stop("uncertain_lift")
+        return float(np.median(delta))
