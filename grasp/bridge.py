@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 from time import monotonic, sleep
 
+import yaml
 from ament_index_python.packages import get_package_prefix
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Joy
@@ -21,6 +22,15 @@ class Bridge:
         """
         self.api = api
         self.args = args
+        profile = Path("limits.local.yaml")
+        if not profile.is_file():
+            raise Stop("Нет limits.local.yaml. Выполните bash deploy.sh и проверьте лимиты.")
+        data = profile.read_bytes()
+        settings = yaml.safe_load(data)["box_arms"]["ros__parameters"]
+        if settings.get("enable_hardware") is not True:
+            raise Stop("Приводы отключены в limits.local.yaml. Доступны vision и plan.")
+        self.snapshot = args.out / "limits.yaml"
+        self.snapshot.write_bytes(data)
         self.process = None
         self.released = False
         if args.button is not None:
@@ -49,17 +59,10 @@ class Bridge:
         """
         if self.api.count_publishers("/arm_sdk") or self.api.count_publishers("/box/arm_status"):
             raise Stop("arm_sdk_busy")
-        profile = Path("limits.local.yaml")
-        overrides = []
-        if not profile.exists():
-            overrides = ["-p", "enable_hardware:=true"]
-            profile = Path("ros/box_bridge/limits.example.yaml")
-        snapshot = self.args.out / "limits.yaml"
-        snapshot.write_bytes(profile.read_bytes())
         binary = Path(get_package_prefix("box_bridge")) / "lib/box_bridge/box_arms"
         with (self.args.out / "arms.log").open("w") as log:
             self.process = subprocess.Popen(
-                [str(binary), "--ros-args", "--params-file", str(snapshot), *overrides],
+                [str(binary), "--ros-args", "--params-file", str(self.snapshot)],
                 stdout=log, stderr=log, start_new_session=True, stdin=subprocess.DEVNULL,
             )
         print("Удерживайте физическую кнопку разрешения до разгрузки рук.", flush=True)
