@@ -1,16 +1,13 @@
 """Клиентские обёртки камеры, кистей и двух рук."""
 
 from collections import deque
-from pathlib import Path
-from threading import Lock, Thread
+from threading import Lock
 from time import monotonic, sleep
 
 import cv2
 import numpy as np
-import rclpy
 from message_filters import Subscriber, TimeSynchronizer
 from rclpy.node import Node
-from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, JointState
@@ -92,6 +89,9 @@ class CameraAPI:
             raise Stop("camera_timeout")
         color, depth, info = pair
         self.previous = stamp(color)
+        age = self.node.get_clock().now().nanoseconds * 1e-9 - self.previous
+        if not 0 <= age <= .25:
+            raise Stop("stale_camera")
         return aligned_frame(color, depth, info)
 
 
@@ -127,13 +127,13 @@ class ArmsAPI(Node):
         super().__init__("box_client")
         self.execute = execute
         self.lock = Lock()
-        self.states = deque(maxlen=250)
+        self.states = deque(maxlen=600)
         self.pads = deque(maxlen=60)
         self.status = ("unknown", 0.)
         self.enabled = 0.
         self.camera = CameraAPI(self)
         self.create_subscription(LowState, "/lowstate", self.state, qos_profile_sensor_data)
-        self.create_subscription(Image, "/box/palms", self.tactile, 1)
+        self.create_subscription(Image, "/box/touch", self.tactile, 1)
         self.create_subscription(String, "/box/arm_status", self.bridge, 1)
         self.create_subscription(Bool, "/box/deadman", self.permit, 1)
         self.get_hand = self.create_client(Getposact, "/Getposact")
@@ -141,7 +141,6 @@ class ArmsAPI(Node):
             self.set_hand = self.create_client(Setpos, "/Setpos")
             self.targets = self.create_publisher(JointState, "/box/targets", 1)
             self.stop_pub = self.create_publisher(Bool, "/box/stop", 1)
-            self.handover = self.create_publisher(Bool, "/box/handover", 1)
 
     def now_s(self) -> float:
         """
@@ -165,12 +164,16 @@ class ArmsAPI(Node):
 
     def tactile(self, msg: Image) -> None:
         """
-        Вход: msg (Image) — две тактильные матрицы.
+        Вход: msg (Image) — две строки матриц ладоней и пальцев.
         Выход: None.
         Описание функции: сохраняет синхронную пару ладоней.
         """
+        if (msg.height, msg.width, msg.step) != (2, 1062, 2124):
+            return
         with self.lock:
-            self.pads.append((stamp(msg), pixels(msg, "16UC1").reshape(2, 8, 14)))
+            if self.pads and stamp(msg) <= self.pads[-1][0]:
+                return
+            self.pads.append((stamp(msg), pixels(msg, "16UC1").reshape(2, 1062)))
 
     def bridge(self, msg: String) -> None:
         """
@@ -195,9 +198,25 @@ class ArmsAPI(Node):
         Описание функции: проверяет свежесть аппаратного допуска.
         """
         mode, last = self.status
+        if self.count_publishers("/box/deadman") != 1:
+            raise Stop("ambiguous_deadman")
         if (not self.execute or mode not in ("idle", "arming", "active")
                 or monotonic() - last > 0.15 or monotonic() - self.enabled > 0.15):
             raise Stop("hardware_not_ready")
+
+    def joints(self, at: float) -> np.ndarray:
+        """
+        Вход: at (float) — время кадра ROS.
+        Выход: ndarray — 29 углов в рад.
+        Описание функции: выбирает ближайший отсчёт независимо от состояния кистей.
+        """
+        with self.lock:
+            if not self.states:
+                raise Stop("missing_lowstate")
+            t, q, _, _ = min(self.states, key=lambda row: abs(row[0] - at))
+        if abs(t - at) > .035 or not np.isfinite(q).all():
+            raise Stop("joint_camera_skew")
+        return q
 
     def get_state(self, at: float | None = None) -> tuple:
         """
@@ -212,7 +231,7 @@ class ArmsAPI(Node):
             if at is None:
                 at = self.pads[-1][0]
             if not (0 <= now - self.states[-1][0] < 0.06 and
-                    0 <= now - self.pads[-1][0] < 0.08 and 0 <= now - at < 0.15):
+                    0 <= now - self.pads[-1][0] < 0.12 and 0 <= now - at < 0.15):
                 raise Stop("expired_feedback")
             state = self.states[int(np.argmin([abs(row[0] - at) for row in self.states]))]
             ts, pads = self.pads[int(np.argmin([abs(row[0] - at) for row in self.pads]))]
@@ -268,33 +287,3 @@ class ArmsAPI(Node):
         """
         if self.execute:
             self.stop_pub.publish(Bool(data=True))
-
-
-def record(folder: Path, count: int) -> None:
-    """
-    Вход: folder (Path) — новый каталог, count (int) — число кадров.
-    Выход: None. Записывает совместимые с SupportFrame файлы NPZ.
-    Описание функции: собирает совмещённую телеметрию без доступа к командам.
-    """
-    folder.mkdir(parents=True, exist_ok=False)
-    rclpy.init(args=[])
-    api = ArmsAPI(execute=False)
-    executor = SingleThreadedExecutor()
-    executor.add_node(api)
-    worker = Thread(target=executor.spin, daemon=True)
-    worker.start()
-    try:
-        deadline = monotonic() + 10.
-        while (not api.states or not api.pads) and monotonic() < deadline:
-            sleep(0.02)
-        for index in range(count):
-            frame = api.camera.get_frame(3.)
-            q, dq, tau, pads = api.get_state(frame.time_s)
-            np.savez(folder / f"{index:06d}.npz", bgr=frame.bgr, depth_mm=frame.depth_mm,
-                     K=frame.k, time_s=frame.time_s, q=q, dq=dq, tau_est=tau, palms=pads)
-    finally:
-        executor.shutdown()
-        worker.join(timeout=1)
-        api.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
